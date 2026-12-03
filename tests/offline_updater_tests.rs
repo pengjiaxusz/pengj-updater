@@ -31,7 +31,7 @@ impl TestTempDir {
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&path);
-        fs::create_dir_all(&path).expect("创建临时测试目录");
+        fs::create_dir_all(&path).expect("create temp test dir");
         Self { path }
     }
 
@@ -48,11 +48,11 @@ impl Drop for TestTempDir {
 
 #[test]
 fn semver_parsing_ordering_and_channel_policy() {
-    let v020_alpha = SemVer::parse("v0.2.0-alpha.2").expect("解析 alpha.2");
-    let v020_alpha10 = SemVer::parse("0.2.0-alpha.10").expect("解析 alpha.10");
-    let v020_rc1 = SemVer::parse("v0.2.0-rc.1+build.42").expect("解析带构建元数据版本");
-    let v020 = SemVer::parse("0.2.0").expect("解析正式版");
-    let v030 = SemVer::parse("v0.3.0").expect("解析下一小版本");
+    let v020_alpha = SemVer::parse("v0.2.0-alpha.2").expect("parse alpha.2");
+    let v020_alpha10 = SemVer::parse("0.2.0-alpha.10").expect("parse alpha.10");
+    let v020_rc1 = SemVer::parse("v0.2.0-rc.1+build.42").expect("parse rc with build metadata");
+    let v020 = SemVer::parse("0.2.0").expect("parse stable");
+    let v030 = SemVer::parse("v0.3.0").expect("parse next minor");
 
     // 预发布数字标识按数值比较：alpha.2 < alpha.10 < rc.1 < 正式版 < 下一版本
     assert!(v020_alpha < v020_alpha10);
@@ -77,7 +77,7 @@ fn semver_parsing_ordering_and_channel_policy() {
         Err(UpdateError::InvalidVersion(_))
     ));
 
-    let (tag, parsed) = normalize_tag("0.4.5").expect("规范化标签");
+    let (tag, parsed) = normalize_tag("0.4.5").expect("normalize tag");
     assert_eq!(tag, "v0.4.5");
     assert_eq!(parsed.to_version_string(), "0.4.5");
 
@@ -143,7 +143,7 @@ fn sha256_nist_vectors_and_manifest_parsing_edges() {
     let abc_hash = ChecksumVerifier::compute_hex(b"abc");
     let manifest = format!(
         "\
-# 发布校验清单注释
+# checksum manifest comment
 {upper}  app-linux-x86_64.tar.gz
 {abc_hash} *app-windows-x86_64.zip
 {abc_hash}  ./app-macos-arm64.tar.gz
@@ -223,7 +223,9 @@ fn rejects_unsafe_relative_paths_in_extractor() {
             raw_binary_asset: false,
         },
     );
-    let err = engine.update(&config).expect_err("应拦截路径穿越");
+    let err = engine
+        .update(&config)
+        .expect_err("must reject path traversal");
     assert!(matches!(err, UpdateError::UnsafePath(_)));
 }
 
@@ -231,11 +233,11 @@ fn rejects_unsafe_relative_paths_in_extractor() {
 fn single_binary_raw_and_archived_layouts_and_old_backup_cleanup() {
     let tmp = TestTempDir::new("single-bin");
     let install_dir = tmp.path();
-    fs::write(install_dir.join("bque"), b"old-bque-v0.1.0").expect("写入旧二进制");
+    fs::write(install_dir.join("bque"), b"old-bque-v0.1.0").expect("write old binary");
     // 预埋两类历史残留备份与一个无关文件，验证清理边界
-    fs::write(install_dir.join("bque.old"), b"stale-1").expect("写入 .old");
-    fs::write(install_dir.join("bque.old-99999-0"), b"stale-2").expect("写入 .old-pid");
-    fs::write(install_dir.join("keep-me.txt"), b"keep").expect("写入保留文件");
+    fs::write(install_dir.join("bque.old"), b"stale-1").expect("write .old backup");
+    fs::write(install_dir.join("bque.old-99999-0"), b"stale-2").expect("write .old-pid backup");
+    fs::write(install_dir.join("keep-me.txt"), b"keep").expect("write unrelated file");
 
     let raw_payload = b"new-bque-v0.2.0".to_vec();
     let raw_hash = sha256_hex(&raw_payload);
@@ -261,12 +263,14 @@ fn single_binary_raw_and_archived_layouts_and_old_backup_cleanup() {
         },
     );
 
-    let report = engine.update(&config).expect("裸单二进制更新成功");
+    let report = engine
+        .update(&config)
+        .expect("raw single binary update succeeds");
     assert!(!report.skipped_up_to_date);
     assert_eq!(report.cleaned_backups, 2);
     assert_eq!(report.sha256.as_deref(), Some(raw_hash.as_str()));
     assert_eq!(
-        fs::read(install_dir.join("bque")).expect("读取新二进制"),
+        fs::read(install_dir.join("bque")).expect("read updated binary"),
         b"new-bque-v0.2.0"
     );
     assert!(!install_dir.join("bque.old").exists());
@@ -279,8 +283,8 @@ fn single_binary_raw_and_archived_layouts_and_old_backup_cleanup() {
 fn dual_binary_atomic_swap_and_tampered_checksum_rejection() {
     let tmp = TestTempDir::new("dual-bin");
     let install_dir = tmp.path();
-    fs::write(install_dir.join("pengj-env"), b"old-cli").expect("写入旧 cli");
-    fs::write(install_dir.join("pengj-env-gui"), b"old-gui").expect("写入旧 gui");
+    fs::write(install_dir.join("pengj-env"), b"old-cli").expect("write old cli");
+    fs::write(install_dir.join("pengj-env-gui"), b"old-gui").expect("write old gui");
 
     let archive_bytes = b"dual-binary-archive-v0.3.0".to_vec();
     let archive_hash = sha256_hex(&archive_bytes);
@@ -317,7 +321,7 @@ fn dual_binary_atomic_swap_and_tampered_checksum_rejection() {
 
     let err = UpdaterEngine::new(tampered_source, extractor.clone())
         .update(&config)
-        .expect_err("篡改包必须报错");
+        .expect_err("tampered package must fail");
     assert!(matches!(err, UpdateError::ChecksumMismatch { .. }));
     assert_eq!(fs::read(install_dir.join("pengj-env")).unwrap(), b"old-cli");
     assert_eq!(
@@ -338,7 +342,7 @@ fn dual_binary_atomic_swap_and_tampered_checksum_rejection() {
         );
     let report = UpdaterEngine::new(good_source, extractor)
         .update(&config)
-        .expect("双二进制更新成功");
+        .expect("dual binary update succeeds");
     assert_eq!(report.replaced_paths.len(), 2);
     assert_eq!(
         fs::read(install_dir.join("pengj-env")).unwrap(),
@@ -354,11 +358,12 @@ fn dual_binary_atomic_swap_and_tampered_checksum_rejection() {
 fn binary_with_assets_atomic_switch_and_missing_assets_abort() {
     let tmp = TestTempDir::new("bin-with-assets");
     let root = tmp.path();
-    fs::create_dir_all(root.join("bin")).expect("创建 bin");
-    fs::create_dir_all(root.join("templates/common")).expect("创建旧 templates");
-    fs::write(root.join("bin/pengj-templates-cli"), b"old-cli-v0.96").expect("写入旧 cli");
-    fs::write(root.join("templates/common/version.txt"), b"v0.96").expect("写入旧模板");
-    fs::write(root.join("templates/common/obsolete.txt"), b"remove-me").expect("写入过时模板");
+    fs::create_dir_all(root.join("bin")).expect("create bin dir");
+    fs::create_dir_all(root.join("templates/common")).expect("create old templates dir");
+    fs::write(root.join("bin/pengj-templates-cli"), b"old-cli-v0.96").expect("write old cli");
+    fs::write(root.join("templates/common/version.txt"), b"v0.96").expect("write old template");
+    fs::write(root.join("templates/common/obsolete.txt"), b"remove-me")
+        .expect("write obsolete template");
 
     let archive = b"templates-bundle-v0.97".to_vec();
     let hash = sha256_hex(&archive);
@@ -394,7 +399,7 @@ fn binary_with_assets_atomic_switch_and_missing_assets_abort() {
         .with_file("pengj-templates/pengj-templates-cli", b"new-cli".to_vec());
     let err = UpdaterEngine::new(source.clone(), incomplete_extractor)
         .update(&config)
-        .expect_err("缺失资源目录必须拒绝");
+        .expect_err("missing assets dir must fail");
     assert!(matches!(err, UpdateError::MissingArtifact(_)));
     assert_eq!(
         fs::read(root.join("bin/pengj-templates-cli")).unwrap(),
@@ -413,7 +418,7 @@ fn binary_with_assets_atomic_switch_and_missing_assets_abort() {
         );
     let report = UpdaterEngine::new(source, full_extractor)
         .update(&config)
-        .expect("二进制+资源目录原子切换成功");
+        .expect("binary with assets update succeeds");
     assert_eq!(report.replaced_paths.len(), 2);
     assert_eq!(
         fs::read(root.join("bin/pengj-templates-cli")).unwrap(),
@@ -431,7 +436,7 @@ fn external_updater_layout_stages_verified_package_and_builds_handoff_args() {
     let tmp = TestTempDir::new("external-updater");
     let target_dir = tmp.path().join("app");
     let staging_dir = tmp.path().join("staging");
-    fs::create_dir_all(&target_dir).expect("创建目标目录");
+    fs::create_dir_all(&target_dir).expect("create target dir");
 
     let payload = b"dunting-desktop-package-v1.2.0".to_vec();
     let hash = sha256_hex(&payload);
@@ -466,12 +471,12 @@ fn external_updater_layout_stages_verified_package_and_builds_handoff_args() {
 
     let report = UpdaterEngine::new(source, MemoryArchiveExtractor::new())
         .update(&config)
-        .expect("外部更新器移交准备成功");
-    let handoff = report.external_handoff.expect("应返回移交契约");
+        .expect("external updater handoff succeeds");
+    let handoff = report.external_handoff.expect("handoff contract present");
     assert_eq!(handoff.updater_binary, updater_bin);
     assert_eq!(handoff.expected_sha256, hash);
     assert_eq!(
-        fs::read(&handoff.package_path).expect("读取暂存包"),
+        fs::read(&handoff.package_path).expect("read staged pkg"),
         payload
     );
     assert_eq!(handoff.args[0], "--wait-pid");
@@ -493,17 +498,17 @@ fn mid_flight_swap_failure_automatically_rolls_back_previous_entries() {
     let root = tmp.path();
     let bin_dir = root.join("bin");
     let locked_parent = root.join("locked");
-    fs::create_dir_all(&bin_dir).expect("创建 bin");
-    fs::create_dir_all(locked_parent.join("templates")).expect("创建受保护模板目录");
-    fs::write(bin_dir.join("tool"), b"original-v1-binary").expect("写入旧二进制");
+    fs::create_dir_all(&bin_dir).expect("create bin dir");
+    fs::create_dir_all(locked_parent.join("templates")).expect("create protected assets dir");
+    fs::write(bin_dir.join("tool"), b"original-v1-binary").expect("write old binary");
     fs::write(
         locked_parent.join("templates/data.txt"),
         b"original-v1-assets",
     )
-    .expect("写入旧模板");
+    .expect("write old assets");
 
     // 锁定父目录为只读，使第二步替换资源目录时必定失败，从而验证第一步已替换的二进制自动回滚
-    fs::set_permissions(&locked_parent, fs::Permissions::from_mode(0o555)).expect("锁定目录");
+    fs::set_permissions(&locked_parent, fs::Permissions::from_mode(0o555)).expect("lock dir");
 
     let archive = b"bundle-v2".to_vec();
     let hash = sha256_hex(&archive);
@@ -534,25 +539,25 @@ fn mid_flight_swap_failure_automatically_rolls_back_previous_entries() {
 
     let err = UpdaterEngine::new(source, extractor)
         .update(&config)
-        .expect_err("第二步失败应返回 InstallFailed");
+        .expect_err("second swap failure must return InstallFailed");
 
     // 恢复权限以便断言读取与析构清理
     let _ = fs::set_permissions(&locked_parent, fs::Permissions::from_mode(0o755));
 
     match err {
         UpdateError::InstallFailed { rolled_back, .. } => {
-            assert!(rolled_back, "中途失败后必须成功回滚此前已替换文件");
+            assert!(rolled_back, "must roll back previously swapped binary");
         }
-        other => panic!("预期 InstallFailed，实际得到: {other:?}"),
+        other => panic!("expected InstallFailed, got: {other:?}"),
     }
 
     // 核心断言：第一步被替换过的二进制已自动恢复为旧版本内容
     assert_eq!(
-        fs::read(bin_dir.join("tool")).expect("读取回滚后的二进制"),
+        fs::read(bin_dir.join("tool")).expect("read rolled-back binary"),
         b"original-v1-binary"
     );
     assert_eq!(
-        fs::read(locked_parent.join("templates/data.txt")).expect("读取旧模板"),
+        fs::read(locked_parent.join("templates/data.txt")).expect("read preserved assets"),
         b"original-v1-assets"
     );
 }
@@ -566,7 +571,7 @@ fn check_dry_run_and_up_to_date_short_circuit() {
 
     let check = engine
         .check("pengjiaxusz/demo", "1.4.0", &VersionPolicy::stable())
-        .expect("检查更新");
+        .expect("check for update");
     assert!(check.update_available);
     assert_eq!(check.latest, "1.5.0");
     assert_eq!(check.latest_tag, "v1.5.0");
@@ -583,7 +588,7 @@ fn check_dry_run_and_up_to_date_short_circuit() {
             raw_binary_asset: false,
         },
     );
-    let skipped = engine.update(&up_to_date_cfg).expect("已是最新应跳过");
+    let skipped = engine.update(&up_to_date_cfg).expect("up-to-date skip");
     assert!(skipped.skipped_up_to_date);
     assert!(skipped.replaced_paths.is_empty());
 
@@ -591,13 +596,13 @@ fn check_dry_run_and_up_to_date_short_circuit() {
     let mut dry_cfg = up_to_date_cfg;
     dry_cfg.current_version = String::from("1.0.0");
     dry_cfg.dry_run = true;
-    let dry = engine.update(&dry_cfg).expect("演习模式成功");
+    let dry = engine.update(&dry_cfg).expect("dry-run succeeds");
     assert!(dry.dry_run);
     assert!(!dry.skipped_up_to_date);
     assert_eq!(dry.replaced_paths, vec![tmp.path().join("demo")]);
 
     // 平台坐标工具基本验证
-    let target = PlatformTarget::current().expect("探测当前平台");
+    let target = PlatformTarget::current().expect("detect current target");
     assert!(
         target
             .asset_name("pengj-updater")
