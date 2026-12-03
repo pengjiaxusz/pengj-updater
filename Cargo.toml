@@ -1,0 +1,12 @@
+[package]
+name = "pengj-updater"
+version = "0.1.0"
+edition = "2024"
+description = "零重型依赖的跨平台 Rust 自更新引擎，支持多安装布局原子替换、SHA-256 校验与失败自动回滚"
+license = "MIT"
+repository = "https://github.com/pengjiaxusz/pengj-updater"
+readme = "README.md"
+keywords = ["updater", "self-update", "sha256", "semver", "cli"]
+categories = ["command-line-utilities", "development-tools"]
+
+[dependencies]

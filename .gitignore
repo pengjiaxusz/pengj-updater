@@ -1,0 +1,15 @@
+# PENGJ_TEMPLATE_START
+# --- common 层 ---
+
+/node_modules
+.env
+.env.*
+!.env.example
+*.log
+
+/.omo/run-continuation
+
+# --- rust 层 ---
+
+/target
+# PENGJ_TEMPLATE_END

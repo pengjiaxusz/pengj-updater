@@ -1,0 +1,88 @@
+name: 手动发版
+
+# 纯手动触发发版流水线：仅支持 workflow_dispatch，禁止绑定主分支 push 自动触发。
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "发版模式：release-please（生成或合并发版 PR 并打标签）或 tag（针对已有标签校验并同步锁文件）"
+        required: true
+        type: choice
+        default: release-please
+        options:
+          - release-please
+          - tag
+      tag_name:
+        description: "当 mode=tag 时指定目标版本标签（如 v0.2.0）"
+        required: false
+        type: string
+        default: ""
+      prerelease:
+        description: "是否为预发布版本（用于校验提示）"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release-please:
+    if: inputs.mode == 'release-please'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      release_created: ${{ steps.release.outputs.release_created }}
+      tag_name: ${{ steps.release.outputs.tag_name }}
+    steps:
+      - name: 运行 release-please
+        id: release
+        uses: googleapis/release-please-action@v4
+        with:
+          token: ${{ secrets.RELEASE_PLEASE_TOKEN || secrets.GITHUB_TOKEN }}
+          config-file: .github/release-please-config.json
+          manifest-file: .github/release-please-manifest.json
+
+  verify-and-sync-lockfile:
+    needs: [release-please]
+    if: >
+      always() &&
+      (
+        (inputs.mode == 'release-please' && needs.release-please.result == 'success' && needs.release-please.outputs.release_created == 'true') ||
+        (inputs.mode == 'tag' && inputs.tag_name != '')
+      )
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: main
+          token: ${{ secrets.RELEASE_PLEASE_TOKEN || secrets.GITHUB_TOKEN }}
+
+      - name: 安装 Rust 稳定工具链
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - name: 发版前全量门禁与单测复核
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --all-targets -- -D warnings
+          cargo test --all-targets
+          cargo test --doc
+
+      - name: 同步 Cargo.lock 自版本
+        run: |
+          cargo update --workspace
+          if ! git diff --quiet Cargo.lock; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add Cargo.lock
+            git commit -m "chore: 同步 Cargo.lock 自版本"
+            git push origin HEAD:main
+          fi
