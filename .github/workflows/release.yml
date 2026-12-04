@@ -64,8 +64,8 @@ jobs:
           ref: main
           token: ${{ secrets.RELEASE_PLEASE_TOKEN || secrets.GITHUB_TOKEN }}
 
-      - name: 安装 Rust 稳定工具链
-        uses: dtolnay/rust-toolchain@stable
+      - name: 安装 Rust nightly 工具链
+        uses: dtolnay/rust-toolchain@nightly
         with:
           components: clippy, rustfmt
 

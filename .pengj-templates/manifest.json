@@ -11,7 +11,7 @@
     "rust-ci"
   ],
   "options": {
-    "channel": "stable",
+    "channel": "nightly",
     "chinese_programming": false,
     "commit_and_push": false,
     "commit_zh": true,
@@ -34,7 +34,7 @@
     ".github/pull_request_template.md": "ef7999ed47385d86be8ca47ab389951923fa95b4df6d59c0942e05c8c888501e",
     ".github/rulesets/gate.json": "2bb6ffbe9d29e527986b86ec139f8ed6138711b594a43240e4e1954a450d67e8",
     ".github/workflows/cache-cleanup.yml": "54ff16dbbbd8491482296b88a4e164f0880a4c8ebd687004ef955ba5d63c9b36",
-    ".github/workflows/ci.yml": "ce1fbdb27c250899352a20ca0d44312cd6ef23c6d7d115a65ee218a39924fb40",
+    ".github/workflows/ci.yml": "23d0a61b93d00014416c96fe0b4ce90819156fc46d3d544b0c59641d04d8fb07",
     ".github/workflows/gate.yml": "0ae9f34e1f308898cb1869ea63f78c8245f9c115a379bd8f0971a5ac929bf950",
     ".gitignore": "04decfa8951717ed5d94f6dc0270b28f1d1a7eab5f222226f845bd8e1d8f20a4",
     ".pengj-templates/gate.toml": "04dd66ecd13e9e8098f8e837b90d9fb54fe66e381af4e2c9b90a632b5f8dda5d",
@@ -50,7 +50,7 @@
     "CONTRIBUTING.md": "c48d76d51c4cacea9ab64f779a5f8049d296d6c01c4efd19bf83c0fcc8b88eec",
     "Cargo.toml": "a2afbcfebbdd34c99b0990662e7a04c6ae0624a4f7805a3ada445f254ca419ea",
     "justfile": "9caf033a8c2703b8b8b5e09e595fcf0c4fabcb5dff34879eddca25ffe27e4c7e",
-    "rust-toolchain.toml": "550d7a5d727260f3c5aa9cfa5b42fc6d7265c67bbfced6c5ca8db2ab0e9e5037",
+    "rust-toolchain.toml": "2cc072d77beaa7c182b73f2af46c8c524e80745db540244345f4f725a82cfaba",
     "src/main.rs": "3023598de2360d51b7c88757ae63e457f6c3840564a936ea8ff3074f30a3cad6"
   }
 }
