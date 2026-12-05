@@ -109,6 +109,24 @@ jobs:
           fi
           exit "$status"
 
+      - name: 校验 ADR 编号唯一性
+        run: |
+          set +e
+          output=$(pengj-templates-cli gate check-adr 2>&1)
+          status=$?
+          set -e
+          printf '%s\n' "$output"
+          if [ "$status" -ne 0 ]; then
+            {
+              echo "## 检测到重复的 ADR 编号"
+              echo ""
+              echo '```'
+              printf '%s\n' "$output"
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit "$status"
+
       - name: 运行代码语言守卫
         if: steps.changes.outputs.code_changed == 'true'
         run: |
