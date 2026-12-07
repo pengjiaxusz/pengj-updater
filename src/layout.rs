@@ -1,16 +1,19 @@
 //! 安装布局策略（[`InstallLayout`]）、跨平台原子替换、失败自动回滚与旧备份清理。
 //!
-//! 统一覆盖生态内五类产品的全部安装形态：
-//! 1. [`InstallLayout::SingleBinary`]：单可执行文件原子替换（如 `bque`）；
-//! 2. [`InstallLayout::DualBinary`]：双可执行文件成对原子替换（如 `pengj-env` 的 CLI + GUI）；
-//! 3. [`InstallLayout::BinaryWithAssets`]：可执行文件 + 随附资源目录同版本原子切换（如 `pengj-templates`）；
-//! 4. [`InstallLayout::ExternalUpdater`]：桌面端独立更新器进程移交与启动参数契约（如 `dunting`、`chahu-render-debugger`）。
+//! 统一覆盖多类安装形态与文件级增量事务替换：
+//! 1. [`InstallLayout::SingleBinary`]：单可执行文件原子替换；
+//! 2. [`InstallLayout::DualBinary`]：双可执行文件成对原子替换；
+//! 3. [`InstallLayout::BinaryWithAssets`]：可执行文件 + 随附资源目录同版本原子切换；
+//! 4. [`InstallLayout::ExternalUpdater`]：桌面端独立更新器进程移交与启动参数契约；
+//! 5. [`apply_file_transaction`]：支持「覆盖/新增 + 删除 `removed_files` + 逐文件 SHA-256 预校验」的
+//!    增强型原子事务替换与逆序 `.bak` 完整回滚。
 
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use crate::checksum::ChecksumVerifier;
 use crate::error::{UpdateError, UpdateResult};
 
 static BACKUP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -68,10 +71,10 @@ impl PlatformTarget {
     }
 }
 
-/// 桌面端独立外部更新器的移交规格（对齐 `dunting` / `chahu-render-debugger` 契约）。
+/// 桌面端独立外部更新器的移交规格。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExternalUpdaterSpec {
-    /// 独立更新器可执行文件路径（如 `dunting-updater.exe`）。
+    /// 独立更新器可执行文件路径。
     pub updater_binary: PathBuf,
     /// 待更新应用安装根目录。
     pub target_dir: PathBuf,
@@ -147,43 +150,65 @@ impl ExternalUpdaterHandoff {
 /// 四种统一安装布局策略。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InstallLayout {
-    /// 单可执行文件原子替换（如 `bque`）。
+    /// 单可执行文件原子替换。
     SingleBinary {
         /// 安装目录。
         install_dir: PathBuf,
-        /// 目标可执行文件名（含平台扩展名，如 `bque` 或 `bque.exe`）。
+        /// 目标可执行文件名（含平台扩展名）。
         binary_name: String,
-        /// 压缩包内部可选顶层子目录名（如 `Some("bque")`）；未命中时自动回退扁平根。
+        /// 压缩包内部可选顶层子目录名；未命中时自动回退扁平根。
         bundle_subdir: Option<String>,
         /// 资产是否为未打包的裸二进制文件（`true` 时跳过解压直接原子替换）。
         raw_binary_asset: bool,
     },
-    /// 双可执行文件成对原子替换（如 `pengj-env` 的 CLI + GUI）。
+    /// 双可执行文件成对原子替换。
     DualBinary {
         /// 安装目录。
         install_dir: PathBuf,
-        /// 主可执行文件名（如 `pengj-env`）。
+        /// 主可执行文件名。
         primary_binary: String,
-        /// 副可执行文件名（如 `pengj-env-gui`）。
+        /// 副可执行文件名。
         secondary_binary: String,
-        /// 压缩包内部可选顶层子目录名（如 `Some("pengj-env")`）。
+        /// 压缩包内部可选顶层子目录名。
         bundle_subdir: Option<String>,
     },
-    /// 可执行文件与随附资源目录同版本原子切换（如 `pengj-templates` 的 `bin/<exe>` + `templates/`）。
+    /// 可执行文件与随附资源目录同版本原子切换。
     BinaryWithAssets {
         /// 安装根目录。
         install_root: PathBuf,
-        /// 二进制相对于 `install_root` 的安装路径（如 `bin/pengj-templates-cli`）。
+        /// 二进制相对于 `install_root` 的安装路径。
         binary_rel_path: PathBuf,
-        /// 压缩包内可执行文件名（如 `pengj-templates-cli`）。
+        /// 压缩包内可执行文件名。
         binary_name: String,
-        /// 随附资源目录名（如 `templates`），同时用于定位包内源目录与目标目录。
+        /// 随附资源目录名，同时用于定位包内源目录与目标目录。
         assets_dir_name: String,
-        /// 压缩包内部可选顶层子目录名（如 `Some("pengj-templates")`）。
+        /// 压缩包内部可选顶层子目录名。
         bundle_subdir: Option<String>,
     },
-    /// 桌面端独立外部更新器移交模式（如 `dunting`、`chahu-render-debugger`）。
+    /// 桌面端独立外部更新器移交模式。
     ExternalUpdater(ExternalUpdaterSpec),
+}
+
+/// 增量文件事务中的单条覆盖/新增条目。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileReplacement {
+    /// 已准备就绪的暂存源文件路径。
+    pub staged: PathBuf,
+    /// 目标应用目录内的落盘文件路径。
+    pub dest: PathBuf,
+    /// 可选预期目标 SHA-256（提供时将在动盘前严格预校验）。
+    pub expected_sha256: Option<String>,
+    /// 是否在 Unix 下赋予可执行权限（`0o755`）。
+    pub executable: bool,
+}
+
+/// 原子文件事务执行成功后的落盘与删除汇总。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AtomicTransactionResult {
+    /// 已成功替换或新增落盘的目标路径列表。
+    pub replaced_paths: Vec<PathBuf>,
+    /// 已成功事务性删除的目标路径列表。
+    pub removed_paths: Vec<PathBuf>,
 }
 
 /// 事务性替换条目类型。
@@ -191,6 +216,8 @@ pub enum InstallLayout {
 pub(crate) enum SwapKind {
     /// 可执行文件（Unix 下自动赋予 `0o755` 权限）。
     Executable,
+    /// 普通数据文件。
+    RegularFile,
     /// 整个目录树。
     Directory,
 }
@@ -203,18 +230,71 @@ pub(crate) struct SwapEntry {
     pub(crate) kind: SwapKind,
 }
 
-/// 已提交的替换记录（用于后续条目失败时逆序回滚）。
-struct CommittedSwap {
-    dest: PathBuf,
-    backup: PathBuf,
-    had_existing: bool,
-    kind: SwapKind,
+/// 已提交的事务操作记录（用于后续步骤失败时按精确逆序回滚）。
+enum CommittedOp {
+    Replaced {
+        dest: PathBuf,
+        backup: PathBuf,
+        had_existing: bool,
+        kind: SwapKind,
+    },
+    Removed {
+        dest: PathBuf,
+        backup: PathBuf,
+        kind: SwapKind,
+    },
+}
+
+/// 在同一原子事务中执行「逐文件 SHA-256 预校验 + 覆盖/新增文件 + 删除 `removals`」；
+/// 任意一步失败时将此前全部已替换与已删除文件从 `.bak` 精确逆序回滚，不留半成品。
+pub fn apply_file_transaction(
+    replacements: &[FileReplacement],
+    removals: &[PathBuf],
+) -> UpdateResult<AtomicTransactionResult> {
+    // 第一阶段：动盘前完成全部暂存文件的存在性与目标 SHA-256 预校验
+    for rep in replacements {
+        if !rep.staged.is_file() {
+            return Err(UpdateError::MissingArtifact(
+                rep.staged.display().to_string(),
+            ));
+        }
+        if let Some(expected) = &rep.expected_sha256 {
+            let label = rep.dest.display().to_string();
+            ChecksumVerifier::verify_file(&label, &rep.staged, expected)?;
+        }
+    }
+
+    let entries: Vec<SwapEntry> = replacements
+        .iter()
+        .map(|rep| SwapEntry {
+            staged: rep.staged.clone(),
+            dest: rep.dest.clone(),
+            kind: if rep.executable {
+                SwapKind::Executable
+            } else {
+                SwapKind::RegularFile
+            },
+        })
+        .collect();
+
+    apply_transaction_internal(&entries, removals)
 }
 
 /// 事务性执行一组文件/目录原子替换；任意一步失败时自动逆序回滚此前所有已替换目标。
 pub(crate) fn apply_swaps_transactionally(entries: &[SwapEntry]) -> UpdateResult<Vec<PathBuf>> {
-    let mut committed: Vec<CommittedSwap> = Vec::with_capacity(entries.len());
+    let result = apply_transaction_internal(entries, &[])?;
+    Ok(result.replaced_paths)
+}
 
+fn apply_transaction_internal(
+    entries: &[SwapEntry],
+    removals: &[PathBuf],
+) -> UpdateResult<AtomicTransactionResult> {
+    let mut committed: Vec<CommittedOp> = Vec::with_capacity(entries.len() + removals.len());
+    let mut replaced_paths = Vec::with_capacity(entries.len());
+    let mut removed_paths = Vec::with_capacity(removals.len());
+
+    // 第二阶段：依次提交覆盖与新增条目
     for entry in entries {
         if let Some(parent) = entry.dest.parent()
             && let Err(err) = fs::create_dir_all(parent)
@@ -226,7 +306,6 @@ pub(crate) fn apply_swaps_transactionally(entries: &[SwapEntry]) -> UpdateResult
             });
         }
 
-        // 先在目标同目录内准备 staged 副本（或同文件系统直接 rename），确保同卷原子换名
         let incoming = match prepare_incoming(&entry.staged, &entry.dest, entry.kind) {
             Ok(path) => path,
             Err(err) => {
@@ -239,7 +318,7 @@ pub(crate) fn apply_swaps_transactionally(entries: &[SwapEntry]) -> UpdateResult
         };
 
         let backup = unique_backup_path(&entry.dest);
-        let had_existing = entry.dest.exists();
+        let had_existing = fs::symlink_metadata(&entry.dest).is_ok();
 
         if had_existing && let Err(err) = fs::rename(&entry.dest, &backup) {
             cleanup_path(&incoming, entry.kind);
@@ -256,7 +335,7 @@ pub(crate) fn apply_swaps_transactionally(entries: &[SwapEntry]) -> UpdateResult
         if let Err(err) = fs::rename(&incoming, &entry.dest) {
             cleanup_path(&incoming, entry.kind);
             let mut current_ok = true;
-            if had_existing && backup.exists() {
+            if had_existing && fs::symlink_metadata(&backup).is_ok() {
                 current_ok = fs::rename(&backup, &entry.dest).is_ok();
             }
             let prev_ok = rollback_committed(&committed);
@@ -269,7 +348,8 @@ pub(crate) fn apply_swaps_transactionally(entries: &[SwapEntry]) -> UpdateResult
             });
         }
 
-        committed.push(CommittedSwap {
+        replaced_paths.push(entry.dest.clone());
+        committed.push(CommittedOp::Replaced {
             dest: entry.dest.clone(),
             backup,
             had_existing,
@@ -277,14 +357,58 @@ pub(crate) fn apply_swaps_transactionally(entries: &[SwapEntry]) -> UpdateResult
         });
     }
 
-    // 全部替换成功后尽力清理临时备份（Windows 上运行中的旧 exe 可能仍被锁定，留待下次清理）
+    // 第三阶段：依次将待删除文件移至同卷 `.bak` 备份（支持后续步骤失败时完整恢复）
+    for target in removals {
+        let Ok(meta) = fs::symlink_metadata(target) else {
+            continue;
+        };
+        let kind = if meta.is_dir() {
+            SwapKind::Directory
+        } else {
+            SwapKind::RegularFile
+        };
+        let backup = unique_backup_path(target);
+        if let Err(err) = fs::rename(target, &backup) {
+            let rolled_back = rollback_committed(&committed);
+            return Err(UpdateError::InstallFailed {
+                message: format!(
+                    "failed to move obsolete file `{}` to backup: {err}",
+                    target.display()
+                ),
+                rolled_back,
+            });
+        }
+        removed_paths.push(target.clone());
+        committed.push(CommittedOp::Removed {
+            dest: target.clone(),
+            backup,
+            kind,
+        });
+    }
+
+    // 第四阶段：全部提交成功后尽力清理临时备份（Windows 上锁定中的旧 exe 留待下次清理）
     for item in &committed {
-        if item.had_existing {
-            cleanup_path(&item.backup, item.kind);
+        match item {
+            CommittedOp::Replaced {
+                backup,
+                had_existing,
+                kind,
+                ..
+            } => {
+                if *had_existing {
+                    cleanup_path(backup, *kind);
+                }
+            }
+            CommittedOp::Removed { backup, kind, .. } => {
+                cleanup_path(backup, *kind);
+            }
         }
     }
 
-    Ok(committed.into_iter().map(|c| c.dest).collect())
+    Ok(AtomicTransactionResult {
+        replaced_paths,
+        removed_paths,
+    })
 }
 
 /// 在目标同父目录内构造待换名的 incoming 路径，确保后续 `rename` 落在同一文件系统。
@@ -308,6 +432,11 @@ fn prepare_incoming(staged: &Path, dest: &Path, kind: SwapKind) -> Result<PathBu
             {
                 use std::os::unix::fs::PermissionsExt;
                 fs::set_permissions(&incoming, fs::Permissions::from_mode(0o755))?;
+            }
+        }
+        SwapKind::RegularFile => {
+            if fs::rename(staged, &incoming).is_err() {
+                fs::copy(staged, &incoming)?;
             }
         }
         SwapKind::Directory => {
@@ -338,26 +467,39 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), std::io::Error> {
     Ok(())
 }
 
-/// 逆序回滚所有已提交的替换条目。
-fn rollback_committed(committed: &[CommittedSwap]) -> bool {
+/// 逆序回滚所有已提交的替换与删除条目。
+fn rollback_committed(committed: &[CommittedOp]) -> bool {
     let mut all_ok = true;
     for item in committed.iter().rev() {
-        let seq = BACKUP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let discard = item
-            .dest
-            .with_file_name(format!(".rollback-discard-{}-{seq}", std::process::id()));
-        if item.dest.exists() {
-            if fs::rename(&item.dest, &discard).is_ok() {
-                cleanup_path(&discard, item.kind);
-            } else {
-                cleanup_path(&item.dest, item.kind);
+        match item {
+            CommittedOp::Replaced {
+                dest,
+                backup,
+                had_existing,
+                kind,
+            } => {
+                let seq = BACKUP_SEQ.fetch_add(1, Ordering::Relaxed);
+                let discard =
+                    dest.with_file_name(format!(".rollback-discard-{}-{seq}", std::process::id()));
+                if fs::symlink_metadata(dest).is_ok() {
+                    if fs::rename(dest, &discard).is_ok() {
+                        cleanup_path(&discard, *kind);
+                    } else {
+                        cleanup_path(dest, *kind);
+                    }
+                }
+                if *had_existing
+                    && fs::symlink_metadata(backup).is_ok()
+                    && fs::rename(backup, dest).is_err()
+                {
+                    all_ok = false;
+                }
             }
-        }
-        if item.had_existing
-            && item.backup.exists()
-            && fs::rename(&item.backup, &item.dest).is_err()
-        {
-            all_ok = false;
+            CommittedOp::Removed { dest, backup, .. } => {
+                if fs::symlink_metadata(backup).is_ok() && fs::rename(backup, dest).is_err() {
+                    all_ok = false;
+                }
+            }
         }
     }
     all_ok
@@ -373,11 +515,11 @@ fn unique_backup_path(dest: &Path) -> PathBuf {
 }
 
 fn cleanup_path(path: &Path, kind: SwapKind) {
-    if !path.exists() {
+    if fs::symlink_metadata(path).is_err() {
         return;
     }
     match kind {
-        SwapKind::Executable => {
+        SwapKind::Executable | SwapKind::RegularFile => {
             let _ = fs::remove_file(path);
         }
         SwapKind::Directory => {

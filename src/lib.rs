@@ -3,8 +3,10 @@
 //! 零重型依赖的跨平台 Rust 自更新核心引擎。
 //!
 //! 本 crate 仅依赖 Rust 标准库（`std`），内置 FIPS 180-4 SHA-256 计算与 `SHA256SUMS.txt` 校验、
-//! 语义化版本比较与发布通道过滤、四种统一安装布局原子替换与失败自动回滚能力，并通过
-//! [`ReleaseSource`] 与 [`ArchiveExtractor`] trait 接缝支持 100% 离线确定性测试。
+//! 语义化版本比较与发布通道过滤、四种统一安装布局原子替换与失败自动回滚能力，
+//! 以及组件级增量更新清单协议（Schema v1）、确定性更新规划器、纯 Rust 二进制差分引擎
+//! （`pengj-delta-v1`）与增强型原子文件事务替换器，并通过 [`ReleaseSource`] 与
+//! [`ArchiveExtractor`] trait 接缝支持 100% 离线确定性测试。
 //!
 //! ## 离线快速示例
 //!
@@ -26,9 +28,12 @@
 
 pub mod archive;
 pub mod checksum;
+pub mod delta;
 pub mod engine;
 pub mod error;
+mod json;
 pub mod layout;
+pub mod manifest;
 pub mod source;
 pub mod version;
 
@@ -39,10 +44,22 @@ pub use archive::{
 pub use checksum::{
     CHECKSUM_MANIFEST_NAME, ChecksumVerifier, parse_sha256sums, sha256_hex, verify_sha256,
 };
+pub use delta::{
+    DEFAULT_MAX_OUTPUT_BYTES, DEFAULT_PATCH_THRESHOLD, DELTA_ALGORITHM_V1, apply_delta,
+    apply_delta_with_limit, compress_bytes, decompress_bytes, generate_delta,
+    generate_delta_with_threshold,
+};
 pub use engine::{UpdateCheckReport, UpdateConfig, UpdateReport, UpdaterEngine};
 pub use error::{UpdateError, UpdateResult};
 pub use layout::{
-    ExternalUpdaterHandoff, ExternalUpdaterSpec, InstallLayout, PlatformTarget, cleanup_old_backups,
+    AtomicTransactionResult, ExternalUpdaterHandoff, ExternalUpdaterSpec, FileReplacement,
+    InstallLayout, PlatformTarget, apply_file_transaction, cleanup_old_backups,
+};
+pub use manifest::{
+    ComponentSpec, DeltaApplyReport, DeltaPatch, FullPackage, MANIFEST_SCHEMA_VERSION,
+    ManifestFile, ManifestSignatureVerifier, PackManifestOptions, PackManifestReport, PlanAction,
+    PlanSummary, UpdateManifest, UpdatePlan, apply_manifest_update, current_utc_rfc3339,
+    pack_manifest, plan_update, verify_manifest_assets,
 };
 pub use source::{
     GitHubReleaseSource, MemoryReleaseSource, ReleaseMetadata, ReleaseSource,

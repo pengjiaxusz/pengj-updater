@@ -1,51 +1,45 @@
 # pengj-updater
 
-零重型依赖的跨平台 Rust 自更新核心引擎，面向 CLI 工具与桌面应用程序提供统一的版本发现、完整性校验、原子替换、失败自动回滚与离线可测能力。
+零重型依赖的跨平台 Rust 自更新核心引擎与增量发布 CLI，面向 CLI 工具与桌面应用程序提供统一的版本发现、完整性校验、组件级增量更新、纯 Rust 二进制差分、原子替换、失败自动回滚与离线可测能力。
 
 ## 设计特性
 
-- **零第三方依赖**：核心库仅依赖 Rust 标准库（`std`），不引入异步运行时或重型 TLS/HTTP 客户端，编译迅速且零供应链负担。
+- **零第三方依赖**：核心库与 CLI 仅依赖 Rust 标准库（`std`），不引入异步运行时、C 工具链或重型 TLS/压缩绑定，编译迅速且零供应链负担。
 - **内置 FIPS 180-4 SHA-256 与清单校验**：内置纯 Rust SHA-256 实现与标准 `SHA256SUMS.txt` 解析器，支持双空格、`*filename` 二进制标记与大小写无关比对。
 - **语义化版本与通道策略**：完整支持 SemVer 2.0 预发布标识比较，内置 `Stable` / `Prerelease` 通道过滤、降级与强制重装控制。
-- **四种统一安装布局（`InstallLayout`）**：
-  1. `SingleBinary`：单可执行文件原子替换（如 `bque`），支持压缩包与直出二进制两种发布资产。
-  2. `DualBinary`：双可执行文件成对原子替换（如 `pengj-env` 的 CLI + GUI 组合），预校验防半升级、失败全量回滚。
-  3. `BinaryWithAssets`：可执行文件与随附资源目录同版本原子切换（如 `pengj-templates` 的 `bin/` + `templates/`），杜绝「新程序配旧资源」错配。
-  4. `ExternalUpdater`：桌面端独立外部更新器进程移交（如 `dunting`、`chahu-render-debugger`），完成校验暂存并生成标准化启动参数契约。
+- **组件级增量更新清单协议（Schema v1）与更新规划器**：支持 `UpdateManifest` JSON 序列化/反序列化、严格相对路径安全校验、可选 Ed25519 验签抽象，以及基于本地 SHA-256 的确定性 `UpdatePlan`（`Skip` / `ApplyDelta` / `DownloadFull` / `Remove`）与流量节省统计。
+- **纯 Rust 二进制差分引擎（`pengj-delta-v1`）**：内置确定性差分生成与防 OOM 边界保护补丁还原，支持体积收益阈值自动省略（默认 70%）与单文件差分失败自动回退完整归档。
+- **增强型事务性原子替换**：支持四种统一安装布局（`SingleBinary`、`DualBinary`、`BinaryWithAssets`、`ExternalUpdater`）及文件级 `apply_file_transaction`（覆盖/新增 + `removed_files` 事务性删除 + 逐文件 SHA-256 预校验 + 失败逆序 `.bak` 完整回滚）。
+- **轻量打包与校验 CLI（`pengj-updater`）**：提供 `pack-manifest`、`verify-manifest`、`generate-delta`、`apply-delta` 四个确定性子命令，支持跨版本不可变组件 URL 复用与滑动窗口基线差分。
 - **100% 离线确定性可测**：通过 `ReleaseSource` 与 `ArchiveExtractor` trait 接缝隔离网络与系统解压工具，附带 `MemoryReleaseSource` 与 `MemoryArchiveExtractor` 测试桩。
 
-## 快速上手
+## CLI 子命令速查
 
-```rust
-use std::path::PathBuf;
-use pengj_updater::{
-    GitHubReleaseSource, InstallLayout, SystemArchiveExtractor, UpdateConfig, UpdaterEngine,
-    VersionPolicy,
-};
+```sh
+# 扫描打包目录并生成 update-manifest.json、单文件资产与滑动窗口差分补丁
+pengj-updater pack-manifest \
+  --root ./dist/v1.1.0 \
+  --version 1.1.0 \
+  --channel stable \
+  --platform linux-x64 \
+  --asset-base-url https://github.com/org/app/releases/download/v1.1.0 \
+  --immutable-components runtime,assets \
+  --delta-targets bin/app \
+  --prev-manifest ./history/v1.0.0/update-manifest.json \
+  --prev-dir ./history/v1.0.0/root \
+  --patch-threshold 0.70 \
+  --out-dir ./release-assets
 
-fn run_update() -> pengj_updater::UpdateResult<()> {
-    let engine = UpdaterEngine::new(GitHubReleaseSource::default(), SystemArchiveExtractor);
-    let config = UpdateConfig {
-        repo: String::from("pengjiaxusz/bque"),
-        current_version: String::from("0.1.0"),
-        target_version: None,
-        asset_name: String::from("bque-linux-x86_64.tar.gz"),
-        checksum_manifest_name: String::from(pengj_updater::CHECKSUM_MANIFEST_NAME),
-        verify_checksum: true,
-        policy: VersionPolicy::stable(),
-        dry_run: true,
-        cleanup_old_files: true,
-        layout: InstallLayout::SingleBinary {
-            install_dir: PathBuf::from("/usr/local/bin"),
-            binary_name: String::from("bque"),
-            bundle_subdir: Some(String::from("bque")),
-            raw_binary_asset: false,
-        },
-    };
-    let report = engine.update(&config)?;
-    println!("目标版本: {}", report.target_version);
-    Ok(())
-}
+# 校验清单结构、本地资产哈希完整性并演练更新计划
+pengj-updater verify-manifest \
+  --manifest ./release-assets/update-manifest.json \
+  --assets-dir ./release-assets \
+  --app-dir ./installed-v1.0.0 \
+  --current-version 1.0.0
+
+# 独立二进制差分生成与还原
+pengj-updater generate-delta --old app-v1 --new app-v2 --out app.pjdelta
+pengj-updater apply-delta --old app-v1 --patch app.pjdelta --out app-v2-restored
 ```
 
 ## 核心模块一览
@@ -55,9 +49,11 @@ fn run_update() -> pengj_updater::UpdateResult<()> {
 | `error` | 统一错误类型 `UpdateError` 与 `UpdateResult<T>` |
 | `version` | `SemVer` 解析比较、`ReleaseChannel` 与 `VersionPolicy` 通道策略 |
 | `checksum` | FIPS 180-4 `sha256_hex`、`parse_sha256sums` 与 `ChecksumVerifier` |
+| `delta` | 纯 Rust 二进制差分引擎（`pengj-delta-v1`）与轻量无损压缩编解码 |
+| `manifest` | 增量清单协议 v1、`UpdatePlan` 规划器、`apply_manifest_update` 与 `pack_manifest` |
 | `source` | `ReleaseSource` trait、`GitHubReleaseSource` 与测试桩 `MemoryReleaseSource` |
 | `archive` | `ArchiveExtractor` trait、`SystemArchiveExtractor`、`MemoryArchiveExtractor` 与路径安全校验 |
-| `layout` | `InstallLayout` 四种布局策略、原子替换回滚、`cleanup_old_backups` 与 `ExternalUpdaterHandoff` |
+| `layout` | `InstallLayout` 四种布局策略、原子替换回滚、`apply_file_transaction` 与 `cleanup_old_backups` |
 | `engine` | `UpdaterEngine` 端到端检查与更新调度、`UpdateConfig` 与报告结构 |
 
 ## 语言与提交规范
