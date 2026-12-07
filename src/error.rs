@@ -1,7 +1,8 @@
 //! 自更新引擎统一错误定义。
 //!
 //! 本模块提供零第三方依赖的 [`UpdateError`] 错误枚举与 [`UpdateResult`] 类型别名，
-//! 覆盖版本解析、远端传输、SHA-256 校验、归档解压、路径安全、原子替换回滚与外部更新器移交等全链路错误。
+//! 覆盖版本解析、远端传输、SHA-256 校验、归档解压、路径安全、增量清单、二进制差分、
+//! 签名验证、原子替换回滚与外部更新器移交等全链路错误。
 
 use std::fmt;
 use std::io;
@@ -35,8 +36,14 @@ pub enum UpdateError {
     Extract(String),
     /// 解压产物中缺失必需的可执行文件或随附资源目录。
     MissingArtifact(String),
-    /// 归档条目包含非法或越界路径（如绝对路径、盘符前缀或 `..`）。
+    /// 归档或清单条目包含非法或越界路径（如绝对路径、盘符前缀或 `..`）。
     UnsafePath(String),
+    /// 增量更新清单格式、字段或完整性校验失败。
+    InvalidManifest(String),
+    /// 二进制差分生成或补丁还原失败。
+    Delta(String),
+    /// 清单数字签名校验失败。
+    Signature(String),
     /// 原子替换中途失败，并记录是否已成功回滚至替换前状态。
     InstallFailed {
         /// 失败原因描述。
@@ -75,6 +82,9 @@ impl fmt::Display for UpdateError {
                 write!(f, "extracted bundle missing required artifact `{name}`")
             }
             Self::UnsafePath(path) => write!(f, "unsafe relative path rejected: `{path}`"),
+            Self::InvalidManifest(msg) => write!(f, "invalid update manifest: {msg}"),
+            Self::Delta(msg) => write!(f, "delta patch operation failed: {msg}"),
+            Self::Signature(msg) => write!(f, "manifest signature verification failed: {msg}"),
             Self::InstallFailed {
                 message,
                 rolled_back,
