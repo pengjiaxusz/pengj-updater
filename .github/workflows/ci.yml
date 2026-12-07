@@ -7,6 +7,7 @@ on:
       - '*.md'
       - 'docs/**'
       - '.agents/**'
+      - 'prototypes/**'
       - '.github/pull_request_template.md'
       - 'LICENSE*'
   merge_group:
@@ -39,7 +40,7 @@ jobs:
     uses: pengjiaxusz/pengj-templates/.github/workflows/rust-ci-reusable.yml@main
     with:
       project_slug: pengj-updater
-      rust_toolchain: nightly
+      rust_toolchain: ""
       submodules: false
       jobs: ${{ inputs.jobs || '' }}
       test_filter: ${{ inputs.test_filter || '' }}
