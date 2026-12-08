@@ -1,0 +1,81 @@
+name: 云端常驻 Windows 桌面
+
+# 薄调用壳：按需启动云端常驻 Windows 2025 双屏交互桌面调试会话（Lavapipe Vulkan 1.3 + VDD 1080p 副屏）。
+on:
+  workflow_dispatch:
+    inputs:
+      runner:
+        description: "Windows Runner 标签（默认 windows-2025）"
+        required: false
+        type: string
+        default: "windows-2025"
+      rust_toolchain:
+        description: "Rust 工具链覆盖（留空自动解析）"
+        required: false
+        type: string
+        default: ""
+      setup_rust:
+        description: "是否准备 Rust 工具链与只读缓存"
+        required: false
+        type: choice
+        default: "auto"
+        options:
+          - auto
+          - "true"
+          - "false"
+      enable_lavapipe:
+        description: "安装并注册 Mesa3D Windows Lavapipe Vulkan 1.3 驱动"
+        required: false
+        type: boolean
+        default: true
+      enable_vdd:
+        description: "安装虚拟显示器驱动（扩展 1920x1080@60Hz 副屏）"
+        required: false
+        type: boolean
+        default: true
+      startup_cmd:
+        description: "可选：开启控制桥前执行的一次性 PowerShell 命令"
+        required: false
+        type: string
+        default: ""
+      transport:
+        description: "控制通道：github-relay（默认，零外部依赖）或 cloudflared"
+        required: false
+        type: choice
+        default: "github-relay"
+        options:
+          - github-relay
+          - cloudflared
+      idle_timeout_minutes:
+        description: "无指令空闲自动关机时间（1..30 分钟，默认 10）"
+        required: false
+        type: string
+        default: "10"
+      max_duration_minutes:
+        description: "单次会话硬上限时间（5..90 分钟，默认 45）"
+        required: false
+        type: string
+        default: "45"
+
+concurrency:
+  group: live-desktop-${{ github.run_id }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  desktop:
+    uses: pengjiaxusz/pengj-templates/.github/workflows/live-desktop-reusable.yml@main
+    with:
+      runner: ${{ inputs.runner || 'windows-2025' }}
+      project_slug: pengj-updater
+      rust_toolchain: ${{ inputs.rust_toolchain || '' }}
+      submodules: "false"
+      setup_rust: ${{ inputs.setup_rust || 'auto' }}
+      enable_lavapipe: ${{ inputs.enable_lavapipe }}
+      enable_vdd: ${{ inputs.enable_vdd }}
+      startup_cmd: ${{ inputs.startup_cmd || '' }}
+      transport: ${{ inputs.transport || 'github-relay' }}
+      idle_timeout_minutes: ${{ inputs.idle_timeout_minutes || '10' }}
+      max_duration_minutes: ${{ inputs.max_duration_minutes || '45' }}
