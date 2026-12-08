@@ -57,13 +57,14 @@ on:
         type: string
         default: ""
       transport:
-        description: "控制通道：github-relay（默认，零外部依赖）或 cloudflared"
+        description: "控制通道：auto（默认，优先 cloudflared 零 API 消耗，失败回退带 ETag 的 github-relay）、cloudflared 或 github-relay"
         required: false
         type: choice
-        default: "github-relay"
+        default: "auto"
         options:
-          - github-relay
+          - auto
           - cloudflared
+          - github-relay
       idle_timeout_minutes:
         description: "智能空闲自动关机时间（1..120 分钟，默认 20）"
         required: false
@@ -97,6 +98,6 @@ jobs:
       enable_lavapipe: ${{ inputs.enable_lavapipe }}
       enable_vdd: ${{ inputs.enable_vdd }}
       startup_cmd: ${{ inputs.startup_cmd || '' }}
-      transport: ${{ inputs.transport || 'github-relay' }}
+      transport: ${{ inputs.transport || 'auto' }}
       idle_timeout_minutes: ${{ inputs.idle_timeout_minutes || '20' }}
       max_duration_minutes: ${{ inputs.max_duration_minutes || '330' }}
