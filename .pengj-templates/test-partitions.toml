@@ -19,6 +19,7 @@
 #   probe             —— 可选，前置探针 `{ package = "...", test = "..." }`
 #   apt_packages      —— 可选，Linux CI 仅在本分区按需安装的 apt 系统包（如 Mesa / Vulkan）
 #   env               —— 可选，本分区运行期注入的环境变量表
+#   shards            —— 可选，并发分片数（>= 2 时在 `gha-matrix` 自动展开为 `--partition slice:i/N`）
 # PENGJ_TEMPLATE_END
 
 exclude_from_tests = []

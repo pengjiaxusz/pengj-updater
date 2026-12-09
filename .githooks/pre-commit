@@ -8,6 +8,7 @@
 # 门禁只存在于 `pengj-templates-cli` 里：本钩子只负责找到二进制，把活儿交给 `pengj-templates-cli gate hook pre-commit`。一个二进制同时覆盖模板引擎、MCP 安装与提交门禁。没有 CLI 就没有规则集，所以直接拦下提交并给出安装命令，而不是让一个跑不起来的检查放行。
 
 set -e
+export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
 
 root=$(git rev-parse --show-toplevel)
 cd "$root"
