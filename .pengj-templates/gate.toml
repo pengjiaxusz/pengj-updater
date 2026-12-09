@@ -26,6 +26,13 @@
 #                            按空白切分（不支持引号与管道）——复杂编排请包进 just 配方，
 #                            这里只留入口名。受限环境可设 PENGJ_GATE_SKIP_PREPUSH_COMMANDS=1
 #                            仅跳过自定义命令，同时保留内置秒级门禁。
+#   test_layout.forbid_scattered_dirs
+#                            可选：禁止新增散落顶层 *.rs 集成测试文件的目录列表
+#                            （例如 ["crates/core/tests"]），避免编译大量独立测试
+#                            二进制；留空表示不启用。
+#   test_layout.allowed_top_level_files
+#                            上述目录中允许保留的顶层入口文件名白名单（默认：
+#                            main.rs、integration.rs、common.rs）。
 #
 # 改这一块没有意义——下次 update 会覆盖。要改就改下面的值。
 # 块以下只有键值、没有注释：这是刻意的——说明放在块外就成了永远不更新的冻结文案，

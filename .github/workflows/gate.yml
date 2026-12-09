@@ -167,6 +167,10 @@ jobs:
           exit "$status"
 
       # 本地 pre-commit 钩子会格式化暂存的 Rust 文件；没装 CLI 时这一步不会发生，所以由服务端补上。
+      - name: 校验 Cargo.lock 一致性
+        if: steps.changes.outputs.code_changed == 'true'
+        run: cargo metadata --locked --format-version 1 >/dev/null
+
       - name: 检查代码格式
         if: steps.changes.outputs.code_changed == 'true'
         run: cargo fmt --all -- --check
