@@ -8,8 +8,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use pengj_updater::{
     DEFAULT_PATCH_THRESHOLD, DELTA_ALGORITHM_V1, FileReplacement, ManifestSignatureVerifier,
     MemoryReleaseSource, PackManifestOptions, PlanAction, UpdateError, UpdateManifest,
-    UpdateResult, apply_delta, apply_file_transaction, apply_manifest_update, generate_delta,
-    pack_manifest, plan_update, sha256_hex, verify_manifest_assets,
+    UpdateResult, apply_delta, apply_file_transaction, apply_manifest_update, compress_bytes,
+    generate_delta, pack_manifest, plan_update, sha256_hex, verify_manifest_assets,
 };
 
 static DELTA_TEST_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -660,4 +660,122 @@ fn cli_end_to_end_pack_verify_and_delta_roundtrip() {
     let lib_patch = generate_delta(&app_v1, &app_v2).expect("lib delta");
     assert_eq!(fs::read(&patch_file).expect("read cli patch"), lib_patch);
     assert_eq!(apply_delta(&app_v1, &lib_patch).expect("lib apply"), app_v2);
+}
+
+#[test]
+fn cli_decompress_roundtrips_pjlz_and_rejects_corrupted_inputs() {
+    let tmp = TempDir::new("cli-decompress");
+    let bin = env!("CARGO_BIN_EXE_pengj-updater");
+
+    // 1. --help 入口可用且展示 decompress 用法
+    let help_top = Command::new(bin)
+        .arg("--help")
+        .output()
+        .expect("run --help");
+    assert!(help_top.status.success());
+    assert!(String::from_utf8_lossy(&help_top.stdout).contains("decompress"));
+
+    let help_sub = Command::new(bin)
+        .args(["decompress", "--help"])
+        .output()
+        .expect("run decompress --help");
+    assert!(help_sub.status.success());
+    assert!(String::from_utf8_lossy(&help_sub.stdout).contains("USAGE: pengj-updater decompress"));
+
+    // 2. 构造确定性压缩载荷并用位置参数解压（验证自动创建嵌套父目录）
+    let mut payload = Vec::new();
+    for i in 0u8..128 {
+        payload.extend_from_slice(b"pengj-updater-cli-decompress-payload-");
+        payload.push(i);
+    }
+    let compressed = compress_bytes(&payload);
+    let in_file = tmp.path().join("asset.pjlz");
+    fs::write(&in_file, &compressed).expect("write compressed input");
+
+    let out_pos = tmp.path().join("nested/dir/restored-pos.bin");
+    let st_pos = Command::new(bin)
+        .args([
+            "decompress",
+            in_file.to_str().unwrap(),
+            out_pos.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run decompress positional");
+    assert!(
+        st_pos.status.success(),
+        "decompress positional failed: {}",
+        String::from_utf8_lossy(&st_pos.stderr)
+    );
+    assert_eq!(fs::read(&out_pos).expect("read restored pos"), payload);
+
+    // 3. 具名参数（--in / --out）与 --expected-sha256 核验
+    let out_named = tmp.path().join("named/restored.bin");
+    let expected_sha = sha256_hex(&payload);
+    let st_named = Command::new(bin)
+        .args([
+            "decompress",
+            "--in",
+            in_file.to_str().unwrap(),
+            "--out",
+            out_named.to_str().unwrap(),
+            "--expected-sha256",
+            &expected_sha,
+        ])
+        .output()
+        .expect("run decompress named");
+    assert!(
+        st_named.status.success(),
+        "decompress named failed: {}",
+        String::from_utf8_lossy(&st_named.stderr)
+    );
+    assert_eq!(fs::read(&out_named).expect("read restored named"), payload);
+
+    // 4. 损坏魔数头必须返回非零错误码且不落盘输出文件
+    let mut bad_magic = compressed.clone();
+    bad_magic[0] ^= 0xFF;
+    let bad_magic_file = tmp.path().join("bad-magic.pjlz");
+    fs::write(&bad_magic_file, &bad_magic).expect("write bad magic");
+    let bad_magic_out = tmp.path().join("should-not-exist-magic.bin");
+    let st_bad_magic = Command::new(bin)
+        .args([
+            "decompress",
+            bad_magic_file.to_str().unwrap(),
+            bad_magic_out.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run decompress bad magic");
+    assert!(!st_bad_magic.status.success());
+    assert!(String::from_utf8_lossy(&st_bad_magic.stderr).contains("error:"));
+    assert!(!bad_magic_out.exists());
+
+    // 5. 截断流必须返回非零错误码且不落盘输出文件
+    let trunc_file = tmp.path().join("truncated.pjlz");
+    fs::write(&trunc_file, &compressed[..compressed.len() - 3]).expect("write truncated");
+    let trunc_out = tmp.path().join("should-not-exist-trunc.bin");
+    let st_trunc = Command::new(bin)
+        .args([
+            "decompress",
+            trunc_file.to_str().unwrap(),
+            trunc_out.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run decompress truncated");
+    assert!(!st_trunc.status.success());
+    assert!(String::from_utf8_lossy(&st_trunc.stderr).contains("error:"));
+    assert!(!trunc_out.exists());
+
+    // 6. 超出 --max-bytes 安全上限必须拒绝且不落盘
+    let limit_out = tmp.path().join("should-not-exist-limit.bin");
+    let st_limit = Command::new(bin)
+        .args([
+            "decompress",
+            in_file.to_str().unwrap(),
+            limit_out.to_str().unwrap(),
+            "--max-bytes",
+            "16",
+        ])
+        .output()
+        .expect("run decompress max-bytes");
+    assert!(!st_limit.status.success());
+    assert!(!limit_out.exists());
 }

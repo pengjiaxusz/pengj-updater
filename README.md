@@ -10,7 +10,7 @@
 - **组件级增量更新清单协议（Schema v1）与更新规划器**：支持 `UpdateManifest` JSON 序列化/反序列化、严格相对路径安全校验、可选 Ed25519 验签抽象，以及基于本地 SHA-256 的确定性 `UpdatePlan`（`Skip` / `ApplyDelta` / `DownloadFull` / `Remove`）与流量节省统计。
 - **纯 Rust 二进制差分引擎（`pengj-delta-v1`）**：内置确定性差分生成与防 OOM 边界保护补丁还原，支持体积收益阈值自动省略（默认 70%）与单文件差分失败自动回退完整归档。
 - **增强型事务性原子替换**：支持四种统一安装布局（`SingleBinary`、`DualBinary`、`BinaryWithAssets`、`ExternalUpdater`）及文件级 `apply_file_transaction`（覆盖/新增 + `removed_files` 事务性删除 + 逐文件 SHA-256 预校验 + 失败逆序 `.bak` 完整回滚）。
-- **轻量打包与校验 CLI（`pengj-updater`）**：提供 `pack-manifest`、`verify-manifest`、`generate-delta`、`apply-delta` 四个确定性子命令，支持跨版本不可变组件 URL 复用与滑动窗口基线差分。
+- **轻量打包与校验 CLI（`pengj-updater`）**：提供 `pack-manifest`、`verify-manifest`、`generate-delta`、`apply-delta`、`decompress` 五个确定性子命令，支持跨版本不可变组件 URL 复用与滑动窗口基线差分。
 - **100% 离线确定性可测**：通过 `ReleaseSource` 与 `ArchiveExtractor` trait 接缝隔离网络与系统解压工具，附带 `MemoryReleaseSource` 与 `MemoryArchiveExtractor` 测试桩。
 
 ## CLI 子命令速查
@@ -40,6 +40,9 @@ pengj-updater verify-manifest \
 # 独立二进制差分生成与还原
 pengj-updater generate-delta --old app-v1 --new app-v2 --out app.pjdelta
 pengj-updater apply-delta --old app-v1 --patch app.pjdelta --out app-v2-restored
+
+# 使用原生 Rust PJLZ1 解码器高速解压 .pjlz 归档
+pengj-updater decompress asset.pjlz ./out/asset.bin
 ```
 
 ## 核心模块一览
