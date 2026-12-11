@@ -4,9 +4,9 @@
 //!
 //! 本 crate 仅依赖 Rust 标准库（`std`），内置 FIPS 180-4 SHA-256 计算与 `SHA256SUMS.txt` 校验、
 //! 语义化版本比较与发布通道过滤、四种统一安装布局原子替换与失败自动回滚能力，
-//! 以及组件级增量更新清单协议（Schema v1）、确定性更新规划器、纯 Rust 二进制差分引擎
-//! （`pengj-delta-v1`）与增强型原子文件事务替换器，并通过 [`ReleaseSource`] 与
-//! [`ArchiveExtractor`] trait 接缝支持 100% 离线确定性测试。
+//! 组件级增量更新清单协议（Schema v1）、确定性更新规划器、纯 Rust 二进制差分引擎
+//! （`pengj-delta-v1`）、增强型原子文件事务替换器与通用外部更新器执行体（[`external_updater`]），
+//! 并通过 [`ReleaseSource`]、[`ArchiveExtractor`] 与 [`ExternalUpdaterRuntime`] trait 接缝支持 100% 离线确定性测试。
 //!
 //! ## 离线快速示例
 //!
@@ -31,6 +31,7 @@ pub mod checksum;
 pub mod delta;
 pub mod engine;
 pub mod error;
+pub mod external_updater;
 mod json;
 pub mod layout;
 pub mod manifest;
@@ -51,6 +52,12 @@ pub use delta::{
 };
 pub use engine::{UpdateCheckReport, UpdateConfig, UpdateReport, UpdaterEngine};
 pub use error::{UpdateError, UpdateResult};
+pub use external_updater::{
+    DEFAULT_LOCK_RETRY_COUNT, DEFAULT_LOCK_RETRY_INTERVAL_MS, DEFAULT_WAIT_TIMEOUT_MS,
+    ExternalUpdateMode, ExternalUpdaterArgs, ExternalUpdaterOptions, ExternalUpdaterReport,
+    ExternalUpdaterRuntime, STAGED_MANIFEST_SCHEMA_VERSION, StagedReplacementEntry,
+    StagedTransactionManifest, SystemExternalUpdaterRuntime, parse_staged_manifest,
+};
 pub use layout::{
     AtomicTransactionResult, ExternalUpdaterHandoff, ExternalUpdaterSpec, FileReplacement,
     InstallLayout, PlatformTarget, apply_file_transaction, cleanup_old_backups,
