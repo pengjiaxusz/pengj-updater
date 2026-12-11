@@ -4,7 +4,8 @@
 //! - `pack-manifest`：扫描应用目录并结合历史清单/基线产出 `update-manifest.json`、单文件资产与差分补丁；
 //! - `verify-manifest`：校验清单结构、安全相对路径、本地资产哈希完整性与可选增量演练计划；
 //! - `generate-delta`：独立生成 `pengj-delta-v1` 二进制差分补丁；
-//! - `apply-delta`：独立应用 `pengj-delta-v1` 二进制差分补丁并可选核验目标 SHA-256。
+//! - `apply-delta`：独立应用 `pengj-delta-v1` 二进制差分补丁并可选核验目标 SHA-256；
+//! - `decompress`：使用原生 Rust `PJLZ1` 解码器高速解压 `.pjlz` 归档文件。
 
 use std::env;
 use std::fs;
@@ -12,9 +13,10 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use pengj_updater::{
-    ChecksumVerifier, DEFAULT_PATCH_THRESHOLD, FullPackage, PackManifestOptions, UpdateError,
-    UpdateManifest, UpdateResult, apply_delta, generate_delta, generate_delta_with_threshold,
-    pack_manifest, plan_update, sha256_hex, verify_manifest_assets,
+    ChecksumVerifier, DEFAULT_MAX_OUTPUT_BYTES, DEFAULT_PATCH_THRESHOLD, FullPackage,
+    PackManifestOptions, UpdateError, UpdateManifest, UpdateResult, apply_delta, decompress_bytes,
+    generate_delta, generate_delta_with_threshold, pack_manifest, plan_update, sha256_hex,
+    verify_manifest_assets,
 };
 
 const USAGE: &str = "\
@@ -28,6 +30,7 @@ COMMANDS:
     verify-manifest  Validate manifest schema, paths, optional local assets, and optional update plan
     generate-delta   Generate a pengj-delta-v1 binary patch between two files
     apply-delta      Apply a pengj-delta-v1 binary patch to reconstruct the target file
+    decompress       Decompress a PJLZ1 (.pjlz) archive file using the native Rust decoder
 
 OPTIONS:
     -h, --help       Print help information
@@ -66,6 +69,7 @@ fn run(args: &[String]) -> UpdateResult<()> {
         "verify-manifest" => cmd_verify_manifest(&args[1..]),
         "generate-delta" => cmd_generate_delta(&args[1..]),
         "apply-delta" => cmd_apply_delta(&args[1..]),
+        "decompress" => cmd_decompress(&args[1..]),
         other => Err(UpdateError::InvalidManifest(format!(
             "unknown subcommand `{other}` (run with --help)"
         ))),
@@ -425,6 +429,119 @@ fn cmd_apply_delta(args: &[String]) -> UpdateResult<()> {
         out_file.display(),
         restored.len()
     );
+    Ok(())
+}
+
+fn cmd_decompress(args: &[String]) -> UpdateResult<()> {
+    let mut in_path: Option<PathBuf> = None;
+    let mut out_path: Option<PathBuf> = None;
+    let mut expected_sha256: Option<String> = None;
+    let mut max_bytes: Option<usize> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        match arg {
+            "-h" | "--help" => {
+                println!(
+                    "USAGE: pengj-updater decompress <INPUT> <OUTPUT> [--expected-sha256 <HEX>] [--max-bytes <BYTES>]\n       pengj-updater decompress --in <PATH> --out <PATH> [--expected-sha256 <HEX>] [--max-bytes <BYTES>]"
+                );
+                return Ok(());
+            }
+            "--in" | "--input" => {
+                if in_path.is_some() {
+                    return Err(UpdateError::Delta(String::from(
+                        "duplicate input path for decompress",
+                    )));
+                }
+                in_path = Some(PathBuf::from(next_value(args, &mut i, arg)?));
+            }
+            "--out" | "--output" => {
+                if out_path.is_some() {
+                    return Err(UpdateError::Delta(String::from(
+                        "duplicate output path for decompress",
+                    )));
+                }
+                out_path = Some(PathBuf::from(next_value(args, &mut i, arg)?));
+            }
+            "--expected-sha256" => {
+                expected_sha256 = Some(next_value(args, &mut i, arg)?);
+            }
+            "--max-bytes" => {
+                let raw = next_value(args, &mut i, arg)?;
+                max_bytes = Some(
+                    raw.parse::<usize>()
+                        .map_err(|_| UpdateError::Delta(format!("invalid --max-bytes `{raw}`")))?,
+                );
+            }
+            other if other.starts_with('-') => {
+                return Err(UpdateError::Delta(format!(
+                    "unknown option `{other}` for decompress"
+                )));
+            }
+            positional => {
+                if in_path.is_none() {
+                    in_path = Some(PathBuf::from(positional));
+                } else if out_path.is_none() {
+                    out_path = Some(PathBuf::from(positional));
+                } else {
+                    return Err(UpdateError::Delta(format!(
+                        "unexpected positional argument `{positional}` for decompress"
+                    )));
+                }
+            }
+        }
+        i += 1;
+    }
+
+    let in_file = in_path.ok_or_else(|| {
+        UpdateError::Delta(String::from(
+            "decompress requires <INPUT> <OUTPUT> (or --in <PATH> --out <PATH>)",
+        ))
+    })?;
+    let out_file = out_path.ok_or_else(|| {
+        UpdateError::Delta(String::from(
+            "decompress requires <INPUT> <OUTPUT> (or --in <PATH> --out <PATH>)",
+        ))
+    })?;
+
+    let compressed = fs::read(&in_file)?;
+    let limit = max_bytes.unwrap_or(DEFAULT_MAX_OUTPUT_BYTES);
+    let restored = decompress_bytes(&compressed, limit)?;
+    let verified_sha256 = if let Some(expected) = &expected_sha256 {
+        Some(ChecksumVerifier::verify_bytes(
+            &out_file.display().to_string(),
+            &restored,
+            expected,
+        )?)
+    } else {
+        None
+    };
+
+    if let Some(parent) = out_file.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(&out_file, &restored)?;
+
+    if let Some(digest) = verified_sha256 {
+        println!(
+            "decompressed input={} output={} in_bytes={} out_bytes={} sha256={digest}",
+            in_file.display(),
+            out_file.display(),
+            compressed.len(),
+            restored.len()
+        );
+    } else {
+        println!(
+            "decompressed input={} output={} in_bytes={} out_bytes={}",
+            in_file.display(),
+            out_file.display(),
+            compressed.len(),
+            restored.len()
+        );
+    }
     Ok(())
 }
 

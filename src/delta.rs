@@ -571,7 +571,7 @@ fn lz_encode(input: &[u8]) -> Vec<u8> {
 }
 
 fn lz_decode(input: &[u8], max_output_bytes: usize) -> UpdateResult<Vec<u8>> {
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(input.len().min(max_output_bytes));
     let mut cursor = 0usize;
 
     while cursor < input.len() {
@@ -628,9 +628,13 @@ fn lz_decode(input: &[u8], max_output_bytes: usize) -> UpdateResult<Vec<u8>> {
                 )));
             }
             let start = out.len() - dist;
-            for i in 0..len {
-                let b = out[start + i];
-                out.push(b);
+            if dist >= len {
+                out.extend_from_within(start..start + len);
+            } else {
+                for i in 0..len {
+                    let b = out[start + i];
+                    out.push(b);
+                }
             }
         }
     }
@@ -732,5 +736,89 @@ mod tests {
         assert!(compressed.len() < data.len() / 5);
         let restored = decompress_bytes(&compressed, DEFAULT_MAX_OUTPUT_BYTES).expect("decompress");
         assert_eq!(restored, data);
+
+        // 空载荷往返校验
+        let empty_compressed = compress_bytes(&[]);
+        assert_eq!(
+            decompress_bytes(&empty_compressed, DEFAULT_MAX_OUTPUT_BYTES)
+                .expect("decompress empty"),
+            Vec::<u8>::new()
+        );
+    }
+
+    #[test]
+    fn decompress_bytes_rejects_corrupted_magic_truncated_streams_and_out_of_bounds() {
+        // 1. 过短或非法魔数头
+        assert!(matches!(
+            decompress_bytes(b"short", DEFAULT_MAX_OUTPUT_BYTES),
+            Err(UpdateError::Delta(_))
+        ));
+        let mut bad_magic = compress_bytes(b"hello world hello world");
+        bad_magic[0] = b'X';
+        assert!(matches!(
+            decompress_bytes(&bad_magic, DEFAULT_MAX_OUTPUT_BYTES),
+            Err(UpdateError::Delta(_))
+        ));
+
+        // 2. 头部声明体积超出安全上限（防 OOM）
+        let valid = compress_bytes(b"0123456789abcdef0123456789abcdef");
+        assert!(matches!(
+            decompress_bytes(&valid, 8),
+            Err(UpdateError::Delta(_))
+        ));
+
+        // 3. 截断载荷（解出长度短于头部声明长度）
+        let truncated = &valid[..valid.len() - 2];
+        assert!(matches!(
+            decompress_bytes(truncated, DEFAULT_MAX_OUTPUT_BYTES),
+            Err(UpdateError::Delta(_))
+        ));
+
+        // 4. 截断字面量段（tag=0x09 声明 10 字节，但只剩 2 字节）
+        let mut trunc_lit = Vec::new();
+        trunc_lit.extend_from_slice(LZ_MAGIC);
+        trunc_lit.extend_from_slice(&10u64.to_le_bytes());
+        trunc_lit.push(0x09);
+        trunc_lit.extend_from_slice(b"ab");
+        assert!(matches!(
+            decompress_bytes(&trunc_lit, DEFAULT_MAX_OUTPUT_BYTES),
+            Err(UpdateError::Delta(_))
+        ));
+
+        // 5. 截断 RLE 段（缺少重复字节值）
+        let mut trunc_rle = Vec::new();
+        trunc_rle.extend_from_slice(LZ_MAGIC);
+        trunc_rle.extend_from_slice(&4u64.to_le_bytes());
+        trunc_rle.push(0x80);
+        assert!(matches!(
+            decompress_bytes(&trunc_rle, DEFAULT_MAX_OUTPUT_BYTES),
+            Err(UpdateError::Delta(_))
+        ));
+
+        // 6. 截断 LZ77 回溯距离（少于 2 字节）
+        let mut trunc_dist = Vec::new();
+        trunc_dist.extend_from_slice(LZ_MAGIC);
+        trunc_dist.extend_from_slice(&8u64.to_le_bytes());
+        trunc_dist.push(0x03);
+        trunc_dist.extend_from_slice(b"abcd");
+        trunc_dist.push(0xC0);
+        trunc_dist.push(0x00);
+        assert!(matches!(
+            decompress_bytes(&trunc_dist, DEFAULT_MAX_OUTPUT_BYTES),
+            Err(UpdateError::Delta(_))
+        ));
+
+        // 7. LZ77 越界回溯距离（dist > 已输出长度）
+        let mut oob_dist = Vec::new();
+        oob_dist.extend_from_slice(LZ_MAGIC);
+        oob_dist.extend_from_slice(&8u64.to_le_bytes());
+        oob_dist.push(0x03);
+        oob_dist.extend_from_slice(b"abcd");
+        oob_dist.push(0xC0);
+        oob_dist.extend_from_slice(&99u16.to_le_bytes());
+        assert!(matches!(
+            decompress_bytes(&oob_dist, DEFAULT_MAX_OUTPUT_BYTES),
+            Err(UpdateError::Delta(_))
+        ));
     }
 }
