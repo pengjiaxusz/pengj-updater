@@ -12,7 +12,7 @@ use crate::checksum::{CHECKSUM_MANIFEST_NAME, ChecksumVerifier};
 use crate::error::{UpdateError, UpdateResult};
 use crate::layout::{
     ExternalUpdaterHandoff, InstallLayout, SwapEntry, SwapKind, apply_swaps_transactionally,
-    cleanup_old_backups, locate_extracted_dir, locate_extracted_file,
+    cleanup_old_backups, cleanup_rollback_backups, locate_extracted_dir, locate_extracted_file,
 };
 use crate::source::{GitHubReleaseSource, ReleaseSource};
 use crate::version::{SemVer, VersionPolicy};
@@ -435,7 +435,7 @@ fn cleanup_layout_backups(layout: &InstallLayout) -> usize {
             install_dir,
             binary_name,
             ..
-        } => cleanup_old_backups(install_dir, binary_name),
+        } => cleanup_old_backups(install_dir, binary_name) + cleanup_rollback_backups(install_dir),
         InstallLayout::DualBinary {
             install_dir,
             primary_binary,
@@ -444,6 +444,7 @@ fn cleanup_layout_backups(layout: &InstallLayout) -> usize {
         } => {
             cleanup_old_backups(install_dir, primary_binary)
                 + cleanup_old_backups(install_dir, secondary_binary)
+                + cleanup_rollback_backups(install_dir)
         }
         InstallLayout::BinaryWithAssets {
             install_root,
@@ -460,7 +461,7 @@ fn cleanup_layout_backups(layout: &InstallLayout) -> usize {
                 _ => 0,
             };
             let assets_cleaned = cleanup_old_backups(install_root, assets_dir_name);
-            bin_cleaned + assets_cleaned
+            bin_cleaned + assets_cleaned + cleanup_rollback_backups(install_root)
         }
         InstallLayout::ExternalUpdater(_) => 0,
     }

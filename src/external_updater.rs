@@ -2,17 +2,18 @@
 //!
 //! 本模块基于 Rust 标准库（`std`）提供桌面应用延迟重启更新交接的完整执行实现，
 //! 使下游宿主仅需极简薄入口二进制即可复用以下能力：
-//! - 延迟重启交接命令行协议解析与参数校验；
+//! - 延迟重启交接命令行协议解析与参数校验（含独立备份目录 `--backup-dir`）；
 //! - 跨平台宿主进程退出轮询（Windows `OpenProcess`/`GetExitCodeProcess`、Unix 存活与僵尸态探测）；
-//! - 目标文件与伴生动态库占用预检与退避重试；
-//! - 多文件暂存事务清单解析（复用内置 JSON 解析器与路径安全校验）及原子事务替换与逆序回滚；
-//! - 单包 `.bak` 原子替换与替换后 SHA-256 复检回滚兜底；
+//! - 多文件暂存事务清单解析（复用内置 JSON 解析器与路径安全校验）及防误报原子事务替换与逆序回滚；
+//! - 独立备份目录保原名移动、跨卷同盘回落子目录（`.update-rollback/<run-id>/`）、同卷直移
+//!   （零 `.old-*`/`.bak-*`/`.incoming-*`）、单文件 `rename` 占锁有界退避重试与成功后延迟保留备份；
+//! - 单包模式同步对齐独立备份目录与替换后 SHA-256 复检回滚兜底；
 //! - 结构化日志落盘、Unix 可执行权限恢复与可选新进程拉起。
 
 use std::collections::BTreeSet;
 use std::env;
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -22,7 +23,10 @@ use crate::archive::{is_safe_relative_path, sanitize_relative_path};
 use crate::checksum::ChecksumVerifier;
 use crate::error::{UpdateError, UpdateResult};
 use crate::json::{JsonValue, parse_json};
-use crate::layout::{FileReplacement, apply_file_transaction};
+use crate::layout::{
+    FileReplacement, FileTransactionOptions, TransactionFs, apply_file_transaction_with_fs,
+    apply_single_package_transaction_with_fs, cleanup_rollback_backups,
+};
 
 /// 暂存多文件事务清单协议版本号。
 pub const STAGED_MANIFEST_SCHEMA_VERSION: u32 = 1;
@@ -30,14 +34,14 @@ pub const STAGED_MANIFEST_SCHEMA_VERSION: u32 = 1;
 pub const UNBOUND_INSTALLER_RECEIPT_FILENAME: &str = ".unbound-installer-receipt.json";
 /// 等待宿主进程退出的默认超时时间（毫秒，60 秒）。
 pub const DEFAULT_WAIT_TIMEOUT_MS: u64 = 60_000;
-/// 文件占用预检默认最大重试次数。
+/// 单文件 `rename` 遇占锁竞争时的默认最大重试次数。
 pub const DEFAULT_LOCK_RETRY_COUNT: u32 = 20;
-/// 文件占用预检默认重试间隔（毫秒）。
+/// 单文件 `rename` 遇占锁竞争时的默认初始退避间隔（毫秒）。
 pub const DEFAULT_LOCK_RETRY_INTERVAL_MS: u64 = 250;
 
 const PID_POLL_INTERVAL_MS: u64 = 50;
 
-static BACKUP_SEQ: AtomicU64 = AtomicU64::new(0);
+static RECEIPT_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// 外部更新器薄入口配置项。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -48,12 +52,10 @@ pub struct ExternalUpdaterOptions {
     pub app_version: String,
     /// 未指定 `--wait-timeout-ms` 时的默认等待超时（毫秒）。
     pub default_wait_timeout_ms: u64,
-    /// 未指定 `--lock-retry-count` 时的默认文件占用预检重试次数。
+    /// 未指定 `--lock-retry-count` 时的默认单文件占锁重试次数。
     pub default_lock_retry_count: u32,
-    /// 未指定 `--lock-retry-interval-ms` 时的默认文件占用预检重试间隔（毫秒）。
+    /// 未指定 `--lock-retry-interval-ms` 时的默认单文件占锁初始退避间隔（毫秒）。
     pub default_lock_retry_interval_ms: u64,
-    /// 宿主预置的额外文件占用预检路径（相对路径按 `--target-dir` 解析）。
-    pub extra_lock_check_paths: Vec<PathBuf>,
 }
 
 impl Default for ExternalUpdaterOptions {
@@ -64,7 +66,6 @@ impl Default for ExternalUpdaterOptions {
             default_wait_timeout_ms: DEFAULT_WAIT_TIMEOUT_MS,
             default_lock_retry_count: DEFAULT_LOCK_RETRY_COUNT,
             default_lock_retry_interval_ms: DEFAULT_LOCK_RETRY_INTERVAL_MS,
-            extra_lock_check_paths: Vec::new(),
         }
     }
 }
@@ -80,14 +81,7 @@ impl ExternalUpdaterOptions {
         }
     }
 
-    /// 追加需要在替换前进行占用预检的相对或绝对路径（如伴生动态库或辅助进程）。
-    #[must_use]
-    pub fn with_lock_check_path(mut self, path: impl Into<PathBuf>) -> Self {
-        self.extra_lock_check_paths.push(path.into());
-        self
-    }
-
-    /// 覆盖默认文件占用预检重试策略。
+    /// 覆盖默认单文件占锁重试策略。
     #[must_use]
     pub const fn with_lock_retry(mut self, retry_count: u32, retry_interval_ms: u64) -> Self {
         self.default_lock_retry_count = retry_count;
@@ -352,18 +346,18 @@ pub struct ExternalUpdaterArgs {
     pub target_file: Option<PathBuf>,
     /// 单包模式或显式覆盖的目标版本号（`--target-version`，用于同步安装收据与 ARP 版本）。
     pub target_version: Option<String>,
+    /// 外部传入的独立备份目录（`--backup-dir`）；跨卷或未指定时自动回落至目标根目录下隐藏子目录。
+    pub backup_dir: Option<PathBuf>,
     /// 更新完成后重拉的宿主主程序路径（`--relaunch`）。
     pub relaunch: Option<PathBuf>,
     /// 是否禁用自动重拉（`--no-relaunch`）。
     pub no_relaunch: bool,
     /// 运行日志输出文件路径（`--log-file`）。
     pub log_file: Option<PathBuf>,
-    /// 文件占用预检最大重试次数（`--lock-retry-count`）。
+    /// 单文件 `rename` 遇占锁竞争时的最大退避重试次数（`--lock-retry-count`）。
     pub lock_retry_count: u32,
-    /// 文件占用预检重试间隔（毫秒，`--lock-retry-interval-ms`）。
+    /// 单文件 `rename` 遇占锁竞争时的初始退避间隔（毫秒，`--lock-retry-interval-ms`）。
     pub lock_retry_interval_ms: u64,
-    /// 额外纳入文件占用预检的路径列表（`--lock-check-path`）。
-    pub lock_check_paths: Vec<PathBuf>,
 }
 
 /// 外部更新器单次执行完成后的结构化结果摘要。
@@ -377,7 +371,9 @@ pub struct ExternalUpdaterReport {
     pub replaced_paths: Vec<PathBuf>,
     /// 已成功事务性删除的废弃文件路径列表。
     pub removed_paths: Vec<PathBuf>,
-    /// 文件占用预检期间实际发生的重试次数。
+    /// 本次事务实际存放延迟保留备份的目录（无旧文件需备份时为 `None`）。
+    pub backup_dir: Option<PathBuf>,
+    /// 事务执行期间因单文件 `rename` 占锁竞争实际发生的重试次数。
     pub occupancy_retries: u32,
     /// 是否成功拉起新主进程。
     pub relaunched: bool,
@@ -394,17 +390,17 @@ pub struct ExternalUpdaterReport {
 /// 外部更新器高层运行时策略接缝。
 ///
 /// 生产环境由 [`SystemExternalUpdaterRuntime`] 实现真实操作系统行为；
-/// 集成测试可注入确定性实现，以隔离真实跨进程竞态、文件锁定与子进程拉起。
+/// 集成测试可注入确定性实现，以隔离真实跨进程竞态、跨卷 `EXDEV`、单文件占锁与子进程拉起。
 pub trait ExternalUpdaterRuntime {
     /// 探测指定 PID 的进程是否仍处于存活状态。
     fn is_process_alive(&self, pid: u32) -> bool;
 
-    /// 探测目标路径当前是否可独占写入（未受其他进程占用锁定）。
-    ///
-    /// 返回 `Ok(())` 表示文件不存在或当前未被占用；返回 `Err(reason)` 表示被占用及原因。
-    fn probe_file_writable(&self, path: &Path) -> Result<(), String>;
+    /// 执行单次原子路径重命名（默认直调 [`fs::rename`]；测试可覆写以注入跨卷或占锁错误）。
+    fn rename_path(&self, from: &Path, to: &Path) -> io::Result<()> {
+        fs::rename(from, to)
+    }
 
-    /// 休眠指定时长（用于 PID 等待轮询与文件占用退避重试）。
+    /// 休眠指定时长（用于 PID 等待轮询与单文件占锁退避重试）。
     fn sleep(&self, duration: Duration);
 
     /// 更新完成后拉起目标宿主可执行文件，返回可选子进程 PID。
@@ -431,10 +427,6 @@ impl ExternalUpdaterRuntime for SystemExternalUpdaterRuntime {
             return false;
         }
         system_is_process_alive(pid)
-    }
-
-    fn probe_file_writable(&self, path: &Path) -> Result<(), String> {
-        system_probe_file_writable(path)
     }
 
     fn sleep(&self, duration: Duration) {
@@ -464,6 +456,18 @@ impl ExternalUpdaterRuntime for SystemExternalUpdaterRuntime {
     }
 }
 
+struct RuntimeTxFs<'a>(&'a dyn ExternalUpdaterRuntime);
+
+impl TransactionFs for RuntimeTxFs<'_> {
+    fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+        self.0.rename_path(from, to)
+    }
+
+    fn sleep(&self, duration: Duration) {
+        self.0.sleep(duration);
+    }
+}
+
 enum ParseOutcome {
     Help(String),
     Version(String),
@@ -472,7 +476,7 @@ enum ParseOutcome {
 
 /// 面向薄入口二进制的顶层 CLI 执行函数。
 ///
-/// 自动读取当前进程命令行参数，执行完整的等待、预检、原子替换、日志落盘与可选重拉流程，
+/// 自动读取当前进程命令行参数，执行完整的等待、原子替换、日志落盘与可选重拉流程，
 /// 并直接返回标准 [`ExitCode`]。
 pub fn run_cli(options: ExternalUpdaterOptions) -> ExitCode {
     let raw_args: Vec<String> = env::args().skip(1).collect();
@@ -556,12 +560,12 @@ fn parse_outcome(args: &[String], options: &ExternalUpdaterOptions) -> UpdateRes
     let mut target_dir: Option<PathBuf> = None;
     let mut target_file: Option<PathBuf> = None;
     let mut target_version: Option<String> = None;
+    let mut backup_dir: Option<PathBuf> = None;
     let mut relaunch: Option<PathBuf> = None;
     let mut no_relaunch = false;
     let mut log_file: Option<PathBuf> = None;
     let mut lock_retry_count = options.default_lock_retry_count;
     let mut lock_retry_interval_ms = options.default_lock_retry_interval_ms;
-    let mut lock_check_paths = Vec::new();
 
     let mut i = 0usize;
     while i < args.len() {
@@ -619,6 +623,9 @@ fn parse_outcome(args: &[String], options: &ExternalUpdaterOptions) -> UpdateRes
                 }
                 target_version = Some(raw);
             }
+            "--backup-dir" => {
+                backup_dir = Some(PathBuf::from(next_arg_value(args, &mut i, flag)?));
+            }
             "--relaunch" => {
                 relaunch = Some(PathBuf::from(next_arg_value(args, &mut i, flag)?));
             }
@@ -644,9 +651,6 @@ fn parse_outcome(args: &[String], options: &ExternalUpdaterOptions) -> UpdateRes
                     ))
                 })?;
             }
-            "--lock-check-path" => {
-                lock_check_paths.push(PathBuf::from(next_arg_value(args, &mut i, flag)?));
-            }
             other => {
                 return Err(UpdateError::ExternalUpdater(format!(
                     "unknown option `{other}` (run with --help)"
@@ -665,6 +669,18 @@ fn parse_outcome(args: &[String], options: &ExternalUpdaterOptions) -> UpdateRes
         return Err(UpdateError::ExternalUpdater(String::from(
             "--target-dir must not be empty",
         )));
+    }
+    if let Some(ref bdir) = backup_dir {
+        if bdir.as_os_str().is_empty() {
+            return Err(UpdateError::ExternalUpdater(String::from(
+                "--backup-dir must not be empty",
+            )));
+        }
+        if bdir == &target_dir {
+            return Err(UpdateError::ExternalUpdater(String::from(
+                "--backup-dir must not equal --target-dir",
+            )));
+        }
     }
 
     match (&manifest, &package) {
@@ -713,12 +729,12 @@ fn parse_outcome(args: &[String], options: &ExternalUpdaterOptions) -> UpdateRes
         target_dir,
         target_file,
         target_version,
+        backup_dir,
         relaunch,
         no_relaunch,
         log_file,
         lock_retry_count,
         lock_retry_interval_ms,
-        lock_check_paths,
     })))
 }
 
@@ -765,12 +781,12 @@ OPTIONS:
     --target-dir <DIR>                Target installation directory
     --target-file <PATH>              Explicit target file path for --package mode
     --target-version <VER>            Target version string for installer metadata sync
+    --backup-dir <DIR>                External backup directory for replaced/removed files
     --relaunch <EXE>                  Host executable to relaunch after update
     --no-relaunch                     Disable relaunching after update
     --log-file <PATH>                 Log file path for structured diagnostics
-    --lock-retry-count <N>            File occupancy precheck retries (default: {retries})
-    --lock-retry-interval-ms <MS>     File occupancy retry interval in ms (default: {interval})
-    --lock-check-path <PATH>          Extra file path to check for occupancy (repeatable)
+    --lock-retry-count <N>            Per-file rename lock retries (default: {retries})
+    --lock-retry-interval-ms <MS>     Initial backoff interval in ms (default: {interval})
     -h, --help                        Print help information
     -V, --version                     Print version information
 ",
@@ -809,7 +825,7 @@ fn execute_parsed(
         ),
     );
 
-    let outcome = run_pipeline(args, options, runtime, mode, &mut logger);
+    let outcome = run_pipeline(args, runtime, mode, &mut logger);
     match outcome {
         Ok(report) => {
             logger.info(
@@ -835,12 +851,12 @@ struct ApplyOutcome {
     target_version: Option<String>,
     replaced_paths: Vec<PathBuf>,
     removed_paths: Vec<PathBuf>,
+    backup_dir: Option<PathBuf>,
     occupancy_retries: u32,
 }
 
 fn run_pipeline(
     args: &ExternalUpdaterArgs,
-    options: &ExternalUpdaterOptions,
     runtime: &dyn ExternalUpdaterRuntime,
     mode: ExternalUpdateMode,
     logger: &mut RunLogger,
@@ -848,16 +864,22 @@ fn run_pipeline(
     // 1. 等待所有指定宿主进程退出（超时则安全中止，绝不动盘）
     wait_for_pids(&args.wait_pids, args.wait_timeout_ms, runtime, logger)?;
 
-    // 2. 组装额外占用预检路径
-    let extra_checks = collect_extra_lock_paths(&args.target_dir, options, &args.lock_check_paths)?;
+    // 2. 在开始本次事务前静默清理目标目录下由历史更新延迟保留的回落备份批次
+    let cleaned_prior = cleanup_rollback_backups(&args.target_dir);
+    if cleaned_prior > 0 {
+        logger.info(
+            "cleanup",
+            &format!("cleaned {cleaned_prior} prior rollback backup batch(es)"),
+        );
+    }
 
-    // 3. 按模式执行预检与事务替换
+    // 3. 按模式执行事务替换（单文件 rename 遇占锁时直接做有界退避重试，不再做全量独占预扫）
     let applied = match mode {
         ExternalUpdateMode::Manifest => {
             let manifest_path = args.manifest.as_ref().ok_or_else(|| {
                 UpdateError::ExternalUpdater(String::from("missing --manifest path"))
             })?;
-            apply_manifest_mode(args, manifest_path, &extra_checks, runtime, logger)?
+            apply_manifest_mode(args, manifest_path, runtime, logger)?
         }
         ExternalUpdateMode::SinglePackage => {
             let package_path = args.package.as_ref().ok_or_else(|| {
@@ -866,14 +888,7 @@ fn run_pipeline(
             let expected_sha256 = args.expected_sha256.as_deref().ok_or_else(|| {
                 UpdateError::ExternalUpdater(String::from("missing --expected-sha256"))
             })?;
-            apply_single_package_mode(
-                args,
-                package_path,
-                expected_sha256,
-                &extra_checks,
-                runtime,
-                logger,
-            )?
+            apply_single_package_mode(args, package_path, expected_sha256, runtime, logger)?
         }
     };
 
@@ -902,6 +917,7 @@ fn run_pipeline(
         target_version: effective_version,
         replaced_paths: applied.replaced_paths,
         removed_paths: applied.removed_paths,
+        backup_dir: applied.backup_dir,
         occupancy_retries: applied.occupancy_retries,
         relaunched,
         relaunch_pid,
@@ -951,99 +967,20 @@ fn wait_for_pids(
     }
 }
 
-fn collect_extra_lock_paths(
-    target_dir: &Path,
-    options: &ExternalUpdaterOptions,
-    cli_paths: &[PathBuf],
-) -> UpdateResult<Vec<PathBuf>> {
-    let mut out = Vec::new();
-    for raw in options
-        .extra_lock_check_paths
-        .iter()
-        .chain(cli_paths.iter())
-    {
-        if raw.is_absolute() {
-            out.push(raw.clone());
-        } else {
-            let raw_str = raw.to_string_lossy();
-            if !is_safe_relative_path(&raw_str) {
-                return Err(UpdateError::UnsafePath(raw_str.into_owned()));
-            }
-            let Some(safe) = sanitize_relative_path(raw) else {
-                return Err(UpdateError::UnsafePath(raw_str.into_owned()));
-            };
-            out.push(target_dir.join(safe));
-        }
+fn build_tx_options(args: &ExternalUpdaterArgs) -> FileTransactionOptions {
+    let mut opts = FileTransactionOptions::default()
+        .with_target_root(&args.target_dir)
+        .with_lock_retry(args.lock_retry_count, args.lock_retry_interval_ms)
+        .with_cleanup_backup_on_commit(false);
+    if let Some(ref bdir) = args.backup_dir {
+        opts = opts.with_backup_dir(bdir);
     }
-    Ok(out)
-}
-
-fn precheck_file_occupancy(
-    paths: &[PathBuf],
-    max_retries: u32,
-    retry_interval_ms: u64,
-    runtime: &dyn ExternalUpdaterRuntime,
-    logger: &mut RunLogger,
-) -> UpdateResult<u32> {
-    if paths.is_empty() {
-        return Ok(0);
-    }
-    logger.info(
-        "lock-check",
-        &format!(
-            "prechecking {} path(s) (max_retries={max_retries}, interval_ms={retry_interval_ms})",
-            paths.len()
-        ),
-    );
-
-    let mut retries = 0u32;
-    loop {
-        let mut blocked: Vec<(PathBuf, String)> = Vec::new();
-        for path in paths {
-            if let Err(reason) = runtime.probe_file_writable(path) {
-                blocked.push((path.clone(), reason));
-            }
-        }
-        if blocked.is_empty() {
-            logger.info(
-                "lock-check",
-                &format!("all target paths are writable (retries={retries})"),
-            );
-            return Ok(retries);
-        }
-
-        if retries >= max_retries {
-            let summary = blocked
-                .iter()
-                .map(|(p, r)| format!("`{}` ({r})", p.display()))
-                .collect::<Vec<_>>()
-                .join(", ");
-            return Err(UpdateError::ExternalUpdater(format!(
-                "target file(s) remained occupied after {max_retries} retries: {summary}"
-            )));
-        }
-
-        retries += 1;
-        let first = &blocked[0];
-        logger.warn(
-            "lock-check",
-            &format!(
-                "path `{}` occupied (attempt {retries}/{max_retries}, total_blocked={}): {}; retrying in {retry_interval_ms}ms",
-                first.0.display(),
-                blocked.len(),
-                first.1
-            ),
-        );
-        if retry_interval_ms > 0 {
-            runtime.sleep(Duration::from_millis(retry_interval_ms));
-        }
-    }
+    opts
 }
 
 fn apply_manifest_mode(
     args: &ExternalUpdaterArgs,
     manifest_path: &Path,
-    extra_checks: &[PathBuf],
     runtime: &dyn ExternalUpdaterRuntime,
     logger: &mut RunLogger,
 ) -> UpdateResult<ApplyOutcome> {
@@ -1053,7 +990,6 @@ fn apply_manifest_mode(
     // 路径规范化、重名与重叠预检
     let mut seen_dests: BTreeSet<PathBuf> = BTreeSet::new();
     let mut replacements = Vec::with_capacity(manifest.entries.len());
-    let mut lock_targets = Vec::new();
 
     for entry in &manifest.entries {
         let Some(safe_rel) = sanitize_relative_path(Path::new(&entry.relative_path)) else {
@@ -1077,7 +1013,6 @@ fn apply_manifest_mode(
                 dest.display()
             )));
         }
-        lock_targets.push(dest.clone());
         replacements.push(FileReplacement {
             staged,
             dest,
@@ -1101,20 +1036,10 @@ fn apply_manifest_mode(
         if !seen_removals.insert(dest.clone()) {
             continue;
         }
-        lock_targets.push(dest.clone());
         removals.push(dest);
     }
 
-    // 合并去重额外占用预检路径
-    let mut unique_locks: Vec<PathBuf> = Vec::new();
-    let mut lock_set: BTreeSet<PathBuf> = BTreeSet::new();
-    for path in lock_targets.into_iter().chain(extra_checks.iter().cloned()) {
-        if lock_set.insert(path.clone()) {
-            unique_locks.push(path);
-        }
-    }
-
-    // 动盘前先行对所有待替换文件进行存在性与 SHA-256 校验，避免因损坏清单反复等待文件锁
+    // 动盘前先行对所有待替换文件进行存在性与 SHA-256 校验
     for rep in &replacements {
         if !rep.staged.is_file() {
             return Err(UpdateError::MissingArtifact(
@@ -1127,15 +1052,6 @@ fn apply_manifest_mode(
         }
     }
 
-    // 文件占用预检与退避重试
-    let retries = precheck_file_occupancy(
-        &unique_locks,
-        args.lock_retry_count,
-        args.lock_retry_interval_ms,
-        runtime,
-        logger,
-    )?;
-
     logger.info(
         "apply",
         &format!(
@@ -1145,13 +1061,16 @@ fn apply_manifest_mode(
             removals.len()
         ),
     );
-    let tx = apply_file_transaction(&replacements, &removals)?;
+    let tx_opts = build_tx_options(args);
+    let tx_fs = RuntimeTxFs(runtime);
+    let tx = apply_file_transaction_with_fs(&replacements, &removals, &tx_opts, &tx_fs)?;
     logger.info(
         "apply",
         &format!(
-            "manifest transaction committed (replaced={}, removed={})",
+            "manifest transaction committed (replaced={}, removed={}, retries={})",
             tx.replaced_paths.len(),
-            tx.removed_paths.len()
+            tx.removed_paths.len(),
+            tx.lock_retries
         ),
     );
 
@@ -1159,7 +1078,8 @@ fn apply_manifest_mode(
         target_version: Some(manifest.target_version),
         replaced_paths: tx.replaced_paths,
         removed_paths: tx.removed_paths,
-        occupancy_retries: retries,
+        backup_dir: tx.backup_dir,
+        occupancy_retries: tx.lock_retries,
     })
 }
 
@@ -1167,7 +1087,6 @@ fn apply_single_package_mode(
     args: &ExternalUpdaterArgs,
     package_path: &Path,
     expected_sha256: &str,
-    extra_checks: &[PathBuf],
     runtime: &dyn ExternalUpdaterRuntime,
     logger: &mut RunLogger,
 ) -> UpdateResult<ApplyOutcome> {
@@ -1189,25 +1108,6 @@ fn apply_single_package_mode(
         )));
     }
 
-    let mut unique_locks = Vec::new();
-    let mut lock_set = BTreeSet::new();
-    if lock_set.insert(target_file.clone()) {
-        unique_locks.push(target_file.clone());
-    }
-    for path in extra_checks {
-        if lock_set.insert(path.clone()) {
-            unique_locks.push(path.clone());
-        }
-    }
-
-    let retries = precheck_file_occupancy(
-        &unique_locks,
-        args.lock_retry_count,
-        args.lock_retry_interval_ms,
-        runtime,
-        logger,
-    )?;
-
     logger.info(
         "apply",
         &format!(
@@ -1216,20 +1116,30 @@ fn apply_single_package_mode(
             target_file.display()
         ),
     );
-    replace_single_package_atomic(package_path, &target_file, expected_sha256)?;
+    let tx_opts = build_tx_options(args);
+    let tx_fs = RuntimeTxFs(runtime);
+    let tx = apply_single_package_transaction_with_fs(
+        package_path,
+        &target_file,
+        expected_sha256,
+        &tx_opts,
+        &tx_fs,
+    )?;
     logger.info(
         "apply",
         &format!(
-            "single-package replacement committed and verified for `{}`",
-            target_file.display()
+            "single-package replacement committed and verified for `{}` (retries={})",
+            target_file.display(),
+            tx.lock_retries
         ),
     );
 
     Ok(ApplyOutcome {
         target_version: None,
-        replaced_paths: vec![target_file],
-        removed_paths: Vec::new(),
-        occupancy_retries: retries,
+        replaced_paths: tx.replaced_paths,
+        removed_paths: tx.removed_paths,
+        backup_dir: tx.backup_dir,
+        occupancy_retries: tx.lock_retries,
     })
 }
 
@@ -1264,99 +1174,6 @@ fn resolve_target_path(target_dir: &Path, raw: &Path) -> UpdateResult<PathBuf> {
         return Err(UpdateError::UnsafePath(raw_str.into_owned()));
     };
     Ok(target_dir.join(safe))
-}
-
-/// 单包 `.bak` 原子替换并在落盘后复检 SHA-256；任一步骤失败则自动从 `.bak` 回滚。
-fn replace_single_package_atomic(
-    package_path: &Path,
-    target_file: &Path,
-    expected_sha256: &str,
-) -> UpdateResult<()> {
-    let parent = target_file.parent().unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent).map_err(|err| UpdateError::InstallFailed {
-        message: format!("failed to create parent dir `{}`: {err}", parent.display()),
-        rolled_back: true,
-    })?;
-
-    let seq = BACKUP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let pid = std::process::id();
-    let name = target_file
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("package");
-    let incoming = parent.join(format!(".{name}.incoming-{pid}-{seq}"));
-    let backup = parent.join(format!("{name}.bak-{pid}-{seq}"));
-    let _ = fs::remove_file(&incoming);
-
-    fs::copy(package_path, &incoming).map_err(|err| UpdateError::InstallFailed {
-        message: format!(
-            "failed to copy package `{}` to incoming path: {err}",
-            package_path.display()
-        ),
-        rolled_back: true,
-    })?;
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if let Err(err) = fs::set_permissions(&incoming, fs::Permissions::from_mode(0o755)) {
-            let _ = fs::remove_file(&incoming);
-            return Err(UpdateError::InstallFailed {
-                message: format!("failed to set executable permissions on incoming file: {err}"),
-                rolled_back: true,
-            });
-        }
-    }
-
-    let had_existing = fs::symlink_metadata(target_file).is_ok();
-    if had_existing && let Err(err) = fs::rename(target_file, &backup) {
-        let _ = fs::remove_file(&incoming);
-        return Err(UpdateError::InstallFailed {
-            message: format!(
-                "failed to back up existing `{}` to `.bak`: {err}",
-                target_file.display()
-            ),
-            rolled_back: true,
-        });
-    }
-
-    if let Err(err) = fs::rename(&incoming, target_file) {
-        let _ = fs::remove_file(&incoming);
-        let rolled_back = if had_existing {
-            fs::rename(&backup, target_file).is_ok()
-        } else {
-            true
-        };
-        return Err(UpdateError::InstallFailed {
-            message: format!(
-                "failed to install incoming package to `{}`: {err}",
-                target_file.display()
-            ),
-            rolled_back,
-        });
-    }
-
-    // 替换后复检目标文件 SHA-256，防落盘损坏
-    let dest_label = target_file.display().to_string();
-    if let Err(verify_err) =
-        ChecksumVerifier::verify_file(&dest_label, target_file, expected_sha256)
-    {
-        let _ = fs::remove_file(target_file);
-        let rolled_back = if had_existing {
-            fs::rename(&backup, target_file).is_ok()
-        } else {
-            true
-        };
-        return Err(UpdateError::InstallFailed {
-            message: format!("post-install SHA-256 verification failed: {verify_err}"),
-            rolled_back,
-        });
-    }
-
-    if had_existing {
-        let _ = fs::remove_file(&backup);
-    }
-    Ok(())
 }
 
 fn maybe_relaunch(
@@ -1490,46 +1307,6 @@ fn system_is_process_alive(_pid: u32) -> bool {
     false
 }
 
-#[cfg(windows)]
-fn system_probe_file_writable(path: &Path) -> Result<(), String> {
-    use std::os::windows::fs::OpenOptionsExt;
-
-    if !path.exists() {
-        return Ok(());
-    }
-    if path.is_dir() {
-        return Ok(());
-    }
-    OpenOptions::new()
-        .read(true)
-        .write(true)
-        .share_mode(0)
-        .open(path)
-        .map(|_| ())
-        .map_err(|err| err.to_string())
-}
-
-#[cfg(unix)]
-fn system_probe_file_writable(path: &Path) -> Result<(), String> {
-    if !path.exists() {
-        return Ok(());
-    }
-    if path.is_dir() {
-        return Ok(());
-    }
-    OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(path)
-        .map(|_| ())
-        .map_err(|err| err.to_string())
-}
-
-#[cfg(not(any(windows, unix)))]
-fn system_probe_file_writable(_path: &Path) -> Result<(), String> {
-    Ok(())
-}
-
 /// 规范化路径用于收据 `installed_files` 去重比对（Windows 下忽略分隔符与 ASCII 大小写差异）。
 fn normalize_receipt_path_key(path: &Path) -> String {
     let raw = path.to_string_lossy().replace('\\', "/");
@@ -1658,7 +1435,7 @@ fn sync_installer_metadata(
     }
 
     let serialized = root.to_pretty_string();
-    let seq = BACKUP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let seq = RECEIPT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp_path = target_dir.join(format!(
         "{UNBOUND_INSTALLER_RECEIPT_FILENAME}.tmp.{}.{seq}",
         std::process::id()
