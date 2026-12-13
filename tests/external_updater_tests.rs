@@ -1,10 +1,12 @@
 //! 通用外部更新器执行体（`external_updater`）端到端集成测试。
 //!
 //! 通过 [`ExternalUpdaterRuntime`] 高层策略接缝驱动真实临时目录上的完整 CLI 协议、
-//! PID 等待、文件占用重试、多文件原子事务替换与逆序回滚、单包兜底替换以及日志落盘行为。
+//! PID 等待、单文件 `rename` 占锁重试与回滚、跨卷 `EXDEV` 自动回落、独立备份目录保原名、
+//! 延迟清理、自更新场景、单包模式对齐以及日志落盘行为。
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -15,7 +17,10 @@ use pengj_updater::external_updater::{
     STAGED_MANIFEST_SCHEMA_VERSION, StagedReplacementEntry, StagedTransactionManifest,
     UNBOUND_INSTALLER_RECEIPT_FILENAME, parse_args, parse_staged_manifest, run_with_runtime,
 };
-use pengj_updater::{UpdateError, UpdateResult, sha256_hex};
+use pengj_updater::{
+    CROSS_DEVICE_STAGING_DIR_NAME, FALLBACK_ROLLBACK_DIR_NAME, UpdateError, UpdateResult,
+    cleanup_rollback_backups, cleanup_stale_backup_dirs, sha256_hex,
+};
 
 static EXT_TEST_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -55,12 +60,77 @@ fn write_file(root: &Path, rel: &str, bytes: &[u8]) -> PathBuf {
     full
 }
 
+fn collect_all_entry_names(root: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            out.push(entry.file_name().to_string_lossy().into_owned());
+            if path.is_dir() {
+                stack.push(path);
+            }
+        }
+    }
+    out
+}
+
+fn assert_no_ransom_like_suffixes(root: &Path) {
+    for name in collect_all_entry_names(root) {
+        assert!(
+            !name.contains(".old-") && !name.ends_with(".old"),
+            "unexpected .old artifact inside target_dir: {name}"
+        );
+        assert!(
+            !name.contains(".bak-") && !name.ends_with(".bak"),
+            "unexpected .bak artifact inside target_dir: {name}"
+        );
+        assert!(
+            !name.contains(".incoming-"),
+            "unexpected .incoming artifact inside target_dir: {name}"
+        );
+    }
+}
+
+fn cross_device_io_error() -> io::Error {
+    #[cfg(windows)]
+    {
+        io::Error::from_raw_os_error(17)
+    }
+    #[cfg(unix)]
+    {
+        io::Error::from_raw_os_error(18)
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        io::Error::new(io::ErrorKind::CrossesDevices, "cross-device link")
+    }
+}
+
+fn lock_io_error() -> io::Error {
+    #[cfg(windows)]
+    {
+        io::Error::from_raw_os_error(32)
+    }
+    #[cfg(not(windows))]
+    {
+        io::Error::new(io::ErrorKind::PermissionDenied, "sharing violation")
+    }
+}
+
 #[derive(Default)]
 struct FakeRuntime {
     /// 每个 PID 仍需保持存活的轮询次数（`u32::MAX` 表示永不退出）。
     pid_alive_polls: Mutex<BTreeMap<u32, u32>>,
-    /// 每个路径返回“被占用”错误的剩余探测次数（`u32::MAX` 表示持续占用）。
-    locked_probes: Mutex<BTreeMap<PathBuf, u32>>,
+    /// 每个 `rename` 源路径返回占锁错误的剩余次数（`u32::MAX` 表示持续占锁）。
+    locked_renames: Mutex<BTreeMap<PathBuf, u32>>,
+    /// 目标路径命中这些前缀时返回跨卷错误（`EXDEV` / `ERROR_NOT_SAME_DEVICE`）。
+    cross_device_dest_prefixes: Mutex<Vec<PathBuf>>,
+    /// 源路径命中这些前缀时返回跨卷错误（`EXDEV` / `ERROR_NOT_SAME_DEVICE`）。
+    cross_device_src_prefixes: Mutex<Vec<PathBuf>>,
     /// 记录所有休眠调用时长。
     sleeps: Mutex<Vec<Duration>>,
     /// 记录所有重拉调用 `(exe, working_dir)`。
@@ -81,11 +151,21 @@ impl FakeRuntime {
         self
     }
 
-    fn with_locked_probes(self, path: PathBuf, blocked_attempts: u32) -> Self {
-        self.locked_probes
+    fn with_locked_rename(self, from: PathBuf, blocked_attempts: u32) -> Self {
+        self.locked_renames
             .lock()
             .unwrap()
-            .insert(path, blocked_attempts);
+            .insert(from, blocked_attempts);
+        self
+    }
+
+    fn with_cross_device_dest(self, prefix: PathBuf) -> Self {
+        self.cross_device_dest_prefixes.lock().unwrap().push(prefix);
+        self
+    }
+
+    fn with_cross_device_src(self, prefix: PathBuf) -> Self {
+        self.cross_device_src_prefixes.lock().unwrap().push(prefix);
         self
     }
 
@@ -124,18 +204,36 @@ impl ExternalUpdaterRuntime for FakeRuntime {
         }
     }
 
-    fn probe_file_writable(&self, path: &Path) -> Result<(), String> {
-        let mut map = self.locked_probes.lock().unwrap();
-        if let Some(remaining) = map.get_mut(path) {
-            if *remaining == u32::MAX {
-                return Err(String::from("file locked by external process"));
-            }
-            if *remaining > 0 {
-                *remaining -= 1;
-                return Err(String::from("transient sharing violation"));
+    fn rename_path(&self, from: &Path, to: &Path) -> io::Result<()> {
+        if self
+            .cross_device_dest_prefixes
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|p| to.starts_with(p))
+            || self
+                .cross_device_src_prefixes
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|p| from.starts_with(p))
+        {
+            return Err(cross_device_io_error());
+        }
+
+        {
+            let mut map = self.locked_renames.lock().unwrap();
+            if let Some(remaining) = map.get_mut(from) {
+                if *remaining == u32::MAX {
+                    return Err(lock_io_error());
+                }
+                if *remaining > 0 {
+                    *remaining -= 1;
+                    return Err(lock_io_error());
+                }
             }
         }
-        Ok(())
+        fs::rename(from, to)
     }
 
     fn sleep(&self, duration: Duration) {
@@ -176,18 +274,23 @@ fn p(path: &Path) -> String {
 }
 
 #[test]
-fn manifest_mode_applies_overwrite_add_remove_sets_executable_and_relaunches() {
+fn manifest_mode_applies_with_external_backup_dir_deferred_cleanup_and_zero_suffix_renames() {
     let tmp = TempDir::new("manifest-ok");
     let target_dir = tmp.path().join("app");
     let staging_dir = tmp.path().join("staging");
+    let rollback_root = tmp.path().join("updates/rollback");
+    let backup_dir = rollback_root.join("2.0.0-1700000000");
     let log_file = tmp.path().join("logs/updater.log");
 
     write_file(&target_dir, "bin/app", b"app-v1");
+    write_file(&target_dir, "bin/updater", b"updater-v1");
     write_file(&target_dir, "legacy/obsolete.dat", b"old-data");
 
     let new_app_bytes = b"app-v2-binary-payload";
+    let new_updater_bytes = b"updater-v2-self-updated";
     let new_asset_bytes = b"theme-v2-asset";
     let staged_app = write_file(&staging_dir, "bin/app", new_app_bytes);
+    let staged_updater = write_file(&staging_dir, "bin/updater", new_updater_bytes);
     let staged_asset = write_file(&staging_dir, "assets/theme.bin", new_asset_bytes);
 
     let manifest = StagedTransactionManifest {
@@ -198,6 +301,12 @@ fn manifest_mode_applies_overwrite_add_remove_sets_executable_and_relaunches() {
                 relative_path: s("bin/app"),
                 staged_path: staged_app,
                 sha256: sha256_hex(new_app_bytes),
+                executable: true,
+            },
+            StagedReplacementEntry {
+                relative_path: s("bin/updater"),
+                staged_path: staged_updater,
+                sha256: sha256_hex(new_updater_bytes),
                 executable: true,
             },
             StagedReplacementEntry {
@@ -225,6 +334,8 @@ fn manifest_mode_applies_overwrite_add_remove_sets_executable_and_relaunches() {
         p(&manifest_path),
         s("--target-dir"),
         p(&target_dir),
+        s("--backup-dir"),
+        p(&backup_dir),
         s("--relaunch"),
         p(&relaunch_exe),
         s("--log-file"),
@@ -237,8 +348,9 @@ fn manifest_mode_applies_overwrite_add_remove_sets_executable_and_relaunches() {
 
     assert_eq!(report.mode, ExternalUpdateMode::Manifest);
     assert_eq!(report.target_version.as_deref(), Some("2.0.0"));
-    assert_eq!(report.replaced_paths.len(), 2);
+    assert_eq!(report.replaced_paths.len(), 3);
     assert_eq!(report.removed_paths.len(), 1);
+    assert_eq!(report.backup_dir.as_deref(), Some(backup_dir.as_path()));
     assert_eq!(report.occupancy_retries, 0);
     assert!(report.relaunched);
     assert_eq!(report.relaunch_pid, Some(7788));
@@ -250,10 +362,31 @@ fn manifest_mode_applies_overwrite_add_remove_sets_executable_and_relaunches() {
 
     assert_eq!(fs::read(target_dir.join("bin/app")).unwrap(), new_app_bytes);
     assert_eq!(
+        fs::read(target_dir.join("bin/updater")).unwrap(),
+        new_updater_bytes
+    );
+    assert_eq!(
         fs::read(target_dir.join("assets/theme.bin")).unwrap(),
         new_asset_bytes
     );
     assert!(!target_dir.join("legacy/obsolete.dat").exists());
+
+    // 独立备份目录保留原始相对路径与文件名，且事务提交后不被同秒批量删除
+    assert_eq!(fs::read(backup_dir.join("bin/app")).unwrap(), b"app-v1");
+    assert_eq!(
+        fs::read(backup_dir.join("bin/updater")).unwrap(),
+        b"updater-v1"
+    );
+    assert_eq!(
+        fs::read(backup_dir.join("legacy/obsolete.dat")).unwrap(),
+        b"old-data"
+    );
+    assert_no_ransom_like_suffixes(&target_dir);
+    assert_no_ransom_like_suffixes(&backup_dir);
+
+    // 模拟下次启动延迟清理历史备份目录
+    assert_eq!(cleanup_stale_backup_dirs(&rollback_root, None), 1);
+    assert!(!backup_dir.exists());
 
     #[cfg(unix)]
     {
@@ -265,7 +398,6 @@ fn manifest_mode_applies_overwrite_add_remove_sets_executable_and_relaunches() {
     let log_text = fs::read_to_string(&log_file).expect("log file created");
     assert!(log_text.contains("[start]"));
     assert!(log_text.contains("[wait-pid]"));
-    assert!(log_text.contains("[lock-check]"));
     assert!(log_text.contains("[apply]"));
     assert!(log_text.contains("[relaunch]"));
     assert!(log_text.contains("[complete]"));
@@ -488,6 +620,7 @@ fn manifest_mode_rolls_back_in_reverse_order_on_mid_transaction_write_failure() 
     let tmp = TempDir::new("rollback");
     let target_dir = tmp.path().join("app");
     let staging_dir = tmp.path().join("staging");
+    let backup_dir = tmp.path().join("rollback/2.0.0");
 
     write_file(&target_dir, "bin/app", b"app-v1-intact");
     // 在目标目录放置与第二条写入路径父目录同名的普通文件，确定性触发中途落盘失败
@@ -527,6 +660,8 @@ fn manifest_mode_rolls_back_in_reverse_order_on_mid_transaction_write_failure() 
         p(&manifest_path),
         s("--target-dir"),
         p(&target_dir),
+        s("--backup-dir"),
+        p(&backup_dir),
         s("--relaunch"),
         p(&target_dir.join("bin/app")),
     ];
@@ -545,17 +680,18 @@ fn manifest_mode_rolls_back_in_reverse_order_on_mid_transaction_write_failure() 
         b"app-v1-intact"
     );
     assert!(runtime.relaunches().is_empty());
+    assert_no_ransom_like_suffixes(&target_dir);
 }
 
 #[test]
-fn occupancy_precheck_retries_transient_lock_and_succeeds() {
+fn per_file_rename_lock_retries_transient_lock_and_succeeds() {
     let tmp = TempDir::new("lock-retry-ok");
     let target_dir = tmp.path().join("app");
     let staging_dir = tmp.path().join("staging");
+    let backup_dir = tmp.path().join("rollback/2.0.0");
     let log_file = tmp.path().join("updater.log");
 
-    write_file(&target_dir, "bin/app", b"v1");
-    let companion_dll = write_file(&target_dir, "bin/helper.dll", b"dll-v1");
+    let target_bin = write_file(&target_dir, "bin/app", b"v1");
     let staged_app = write_file(&staging_dir, "app", b"v2");
 
     let manifest = StagedTransactionManifest {
@@ -575,87 +711,199 @@ fn occupancy_precheck_retries_transient_lock_and_succeeds() {
         manifest.to_json_string().as_bytes(),
     );
 
-    let runtime = FakeRuntime::new().with_locked_probes(companion_dll, 3);
+    let runtime = FakeRuntime::new().with_locked_rename(target_bin.clone(), 3);
     let args = vec![
         s("--manifest"),
         p(&manifest_path),
         s("--target-dir"),
         p(&target_dir),
+        s("--backup-dir"),
+        p(&backup_dir),
         s("--lock-retry-count"),
         s("5"),
-        s("--lock-retry-interval-ms"),
-        s("100"),
-        s("--lock-check-path"),
-        s("bin/helper.dll"),
-        s("--log-file"),
-        p(&log_file),
-    ];
-
-    let report = run_with_runtime(&args, &ExternalUpdaterOptions::default(), &runtime)
-        .expect("transient lock should succeed after retries");
-    assert_eq!(report.occupancy_retries, 3);
-    assert_eq!(runtime.sleep_count(), 3);
-    assert_eq!(fs::read(target_dir.join("bin/app")).unwrap(), b"v2");
-
-    let log_text = fs::read_to_string(&log_file).expect("log written");
-    assert!(log_text.contains("[WARN] [lock-check]"));
-    assert!(log_text.contains("attempt 3/5"));
-}
-
-#[test]
-fn occupancy_precheck_times_out_safely_without_mutating_target() {
-    let tmp = TempDir::new("lock-timeout");
-    let target_dir = tmp.path().join("app");
-    let staging_dir = tmp.path().join("staging");
-    let log_file = tmp.path().join("updater.log");
-
-    let target_bin = write_file(&target_dir, "bin/app", b"v1-locked");
-    let staged_app = write_file(&staging_dir, "app", b"v2");
-
-    let manifest = StagedTransactionManifest {
-        schema_version: STAGED_MANIFEST_SCHEMA_VERSION,
-        target_version: s("2.0.0"),
-        entries: vec![StagedReplacementEntry {
-            relative_path: s("bin/app"),
-            staged_path: staged_app,
-            sha256: sha256_hex(b"v2"),
-            executable: true,
-        }],
-        removed_files: Vec::new(),
-    };
-    let manifest_path = write_file(
-        &staging_dir,
-        "manifest.json",
-        manifest.to_json_string().as_bytes(),
-    );
-
-    let runtime = FakeRuntime::new().with_locked_probes(target_bin.clone(), u32::MAX);
-    let args = vec![
-        s("--manifest"),
-        p(&manifest_path),
-        s("--target-dir"),
-        p(&target_dir),
-        s("--lock-retry-count"),
-        s("3"),
         s("--lock-retry-interval-ms"),
         s("50"),
         s("--log-file"),
         p(&log_file),
     ];
 
-    let err = run_with_runtime(&args, &ExternalUpdaterOptions::default(), &runtime)
-        .expect_err("persistent file occupancy must time out");
-    assert!(matches!(err, UpdateError::ExternalUpdater(_)));
-    assert!(
-        err.to_string()
-            .contains("remained occupied after 3 retries")
+    let report = run_with_runtime(&args, &ExternalUpdaterOptions::default(), &runtime)
+        .expect("transient lock should succeed after bounded retries");
+    assert_eq!(report.occupancy_retries, 3);
+    assert_eq!(runtime.sleep_count(), 3);
+    assert_eq!(fs::read(&target_bin).unwrap(), b"v2");
+    assert_eq!(fs::read(backup_dir.join("bin/app")).unwrap(), b"v1");
+
+    let log_text = fs::read_to_string(&log_file).expect("log written");
+    assert!(log_text.contains("retries=3"));
+}
+
+#[test]
+fn per_file_rename_persistent_lock_exhausts_retries_and_rolls_back_previous_files() {
+    let tmp = TempDir::new("lock-timeout");
+    let target_dir = tmp.path().join("app");
+    let staging_dir = tmp.path().join("staging");
+    let backup_dir = tmp.path().join("rollback/2.0.0");
+    let log_file = tmp.path().join("updater.log");
+
+    let file_a = write_file(&target_dir, "bin/a.bin", b"a-v1");
+    let file_b = write_file(&target_dir, "bin/b.bin", b"b-v1-locked");
+    let staged_a = write_file(&staging_dir, "a.bin", b"a-v2");
+    let staged_b = write_file(&staging_dir, "b.bin", b"b-v2");
+
+    let manifest = StagedTransactionManifest {
+        schema_version: STAGED_MANIFEST_SCHEMA_VERSION,
+        target_version: s("2.0.0"),
+        entries: vec![
+            StagedReplacementEntry {
+                relative_path: s("bin/a.bin"),
+                staged_path: staged_a,
+                sha256: sha256_hex(b"a-v2"),
+                executable: true,
+            },
+            StagedReplacementEntry {
+                relative_path: s("bin/b.bin"),
+                staged_path: staged_b,
+                sha256: sha256_hex(b"b-v2"),
+                executable: false,
+            },
+        ],
+        removed_files: Vec::new(),
+    };
+    let manifest_path = write_file(
+        &staging_dir,
+        "manifest.json",
+        manifest.to_json_string().as_bytes(),
     );
-    assert_eq!(fs::read(&target_bin).unwrap(), b"v1-locked");
+
+    let runtime = FakeRuntime::new().with_locked_rename(file_b.clone(), u32::MAX);
+    let args = vec![
+        s("--manifest"),
+        p(&manifest_path),
+        s("--target-dir"),
+        p(&target_dir),
+        s("--backup-dir"),
+        p(&backup_dir),
+        s("--lock-retry-count"),
+        s("3"),
+        s("--lock-retry-interval-ms"),
+        s("25"),
+        s("--log-file"),
+        p(&log_file),
+    ];
+
+    let err = run_with_runtime(&args, &ExternalUpdaterOptions::default(), &runtime)
+        .expect_err("persistent file lock must fail and roll back");
+    assert!(matches!(
+        err,
+        UpdateError::InstallFailed {
+            rolled_back: true,
+            ..
+        }
+    ));
+    assert_eq!(fs::read(&file_a).unwrap(), b"a-v1");
+    assert_eq!(fs::read(&file_b).unwrap(), b"b-v1-locked");
     assert_eq!(runtime.sleep_count(), 3);
 
     let log_text = fs::read_to_string(&log_file).expect("log written");
     assert!(log_text.contains("[ERROR] [failed]"));
-    assert!(log_text.contains("remained occupied"));
+}
+
+#[test]
+fn cross_device_backup_and_staged_fallback_works_and_cleans_up_on_next_run() {
+    let tmp = TempDir::new("cross-device");
+    let target_dir = tmp.path().join("app");
+    let staging_dir = tmp.path().join("cross-volume-staging");
+    let external_backup = tmp.path().join("cross-volume-backup");
+
+    write_file(&target_dir, "bin/updater.exe", b"updater-v1");
+    write_file(&target_dir, "old.dat", b"obsolete-v1");
+    let staged_v2 = write_file(&staging_dir, "updater.exe", b"updater-v2");
+
+    let manifest = StagedTransactionManifest {
+        schema_version: STAGED_MANIFEST_SCHEMA_VERSION,
+        target_version: s("2.0.0"),
+        entries: vec![StagedReplacementEntry {
+            relative_path: s("bin/updater.exe"),
+            staged_path: staged_v2,
+            sha256: sha256_hex(b"updater-v2"),
+            executable: true,
+        }],
+        removed_files: vec![s("old.dat")],
+    };
+    let manifest_path = write_file(
+        &staging_dir,
+        "manifest.json",
+        manifest.to_json_string().as_bytes(),
+    );
+
+    let runtime = FakeRuntime::new()
+        .with_cross_device_dest(external_backup.clone())
+        .with_cross_device_src(staging_dir.clone());
+    let args = vec![
+        s("--manifest"),
+        p(&manifest_path),
+        s("--target-dir"),
+        p(&target_dir),
+        s("--backup-dir"),
+        p(&external_backup),
+    ];
+
+    let report = run_with_runtime(&args, &ExternalUpdaterOptions::default(), &runtime)
+        .expect("cross-device fallback should succeed");
+    let fallback_backup = report
+        .backup_dir
+        .expect("fallback backup dir should be recorded");
+    assert!(fallback_backup.starts_with(target_dir.join(FALLBACK_ROLLBACK_DIR_NAME)));
+    assert_eq!(
+        fs::read(fallback_backup.join("bin/updater.exe")).unwrap(),
+        b"updater-v1"
+    );
+    assert_eq!(
+        fs::read(fallback_backup.join("old.dat")).unwrap(),
+        b"obsolete-v1"
+    );
+    assert_eq!(
+        fs::read(target_dir.join("bin/updater.exe")).unwrap(),
+        b"updater-v2"
+    );
+    assert!(!target_dir.join(CROSS_DEVICE_STAGING_DIR_NAME).exists());
+    assert_no_ransom_like_suffixes(&target_dir);
+
+    // 触发下一次更新：前置清理应自动移除上一次回落备份批次
+    let staged_v3 = write_file(&staging_dir, "updater-v3.exe", b"updater-v3");
+    let manifest_v3 = StagedTransactionManifest {
+        schema_version: STAGED_MANIFEST_SCHEMA_VERSION,
+        target_version: s("3.0.0"),
+        entries: vec![StagedReplacementEntry {
+            relative_path: s("bin/updater.exe"),
+            staged_path: staged_v3,
+            sha256: sha256_hex(b"updater-v3"),
+            executable: true,
+        }],
+        removed_files: Vec::new(),
+    };
+    let manifest_v3_path = write_file(
+        &staging_dir,
+        "manifest-v3.json",
+        manifest_v3.to_json_string().as_bytes(),
+    );
+    let args_v3 = vec![
+        s("--manifest"),
+        p(&manifest_v3_path),
+        s("--target-dir"),
+        p(&target_dir),
+    ];
+    let report_v3 = run_with_runtime(
+        &args_v3,
+        &ExternalUpdaterOptions::default(),
+        &FakeRuntime::new(),
+    )
+    .expect("second update cleans prior fallback batch");
+    assert!(!fallback_backup.exists());
+    assert!(report_v3.backup_dir.is_some());
+    assert_eq!(cleanup_rollback_backups(&target_dir), 1);
+    assert!(!target_dir.join(FALLBACK_ROLLBACK_DIR_NAME).exists());
 }
 
 #[test]
@@ -710,10 +958,12 @@ fn wait_pid_timeout_aborts_safely_without_mutating_target() {
 }
 
 #[test]
-fn single_package_fallback_replaces_verifies_and_respects_no_relaunch() {
+fn single_package_fallback_uses_backup_dir_deferred_cleanup_and_no_bak_suffix() {
     let tmp = TempDir::new("single-pkg-ok");
     let target_dir = tmp.path().join("app");
     let staging_dir = tmp.path().join("staging");
+    let rollback_root = tmp.path().join("updates/rollback");
+    let backup_dir = rollback_root.join("single-pkg-run");
     let log_file = tmp.path().join("updater.log");
 
     let target_bin = write_file(&target_dir, "my-app", b"old-binary");
@@ -728,6 +978,8 @@ fn single_package_fallback_replaces_verifies_and_respects_no_relaunch() {
         sha256_hex(new_bytes),
         s("--target-dir"),
         p(&target_dir),
+        s("--backup-dir"),
+        p(&backup_dir),
         s("--relaunch"),
         p(&target_bin),
         s("--no-relaunch"),
@@ -740,17 +992,19 @@ fn single_package_fallback_replaces_verifies_and_respects_no_relaunch() {
     assert_eq!(report.mode, ExternalUpdateMode::SinglePackage);
     assert_eq!(report.target_version, None);
     assert_eq!(report.replaced_paths, vec![target_bin.clone()]);
+    assert_eq!(report.backup_dir.as_deref(), Some(backup_dir.as_path()));
     assert!(!report.relaunched);
     assert_eq!(report.relaunch_pid, None);
     assert!(runtime.relaunches().is_empty());
     assert_eq!(fs::read(&target_bin).unwrap(), new_bytes);
 
-    let leftover_baks: Vec<_> = fs::read_dir(&target_dir)
-        .unwrap()
-        .flatten()
-        .filter(|e| e.file_name().to_string_lossy().contains(".bak-"))
-        .collect();
-    assert!(leftover_baks.is_empty(), "backup file should be cleaned up");
+    // 原文件以原名保留在独立备份目录中，目标目录零 .bak-* / .old-* / .incoming-* 痕迹
+    assert_eq!(fs::read(backup_dir.join("my-app")).unwrap(), b"old-binary");
+    assert_no_ransom_like_suffixes(&target_dir);
+    assert_no_ransom_like_suffixes(&backup_dir);
+
+    assert_eq!(cleanup_stale_backup_dirs(&rollback_root, None), 1);
+    assert!(!backup_dir.exists());
 
     #[cfg(unix)]
     {
@@ -867,6 +1121,36 @@ fn cli_arg_validation_rejects_invalid_flag_combinations() {
         .is_err()
     );
 
+    // --backup-dir 为空或与 --target-dir 相同
+    assert!(
+        parse_args(
+            &[
+                s("--manifest"),
+                s("m.json"),
+                s("--target-dir"),
+                s("/tmp/app"),
+                s("--backup-dir"),
+                s(""),
+            ],
+            &opts
+        )
+        .is_err()
+    );
+    assert!(
+        parse_args(
+            &[
+                s("--manifest"),
+                s("m.json"),
+                s("--target-dir"),
+                s("/tmp/app"),
+                s("--backup-dir"),
+                s("/tmp/app"),
+            ],
+            &opts
+        )
+        .is_err()
+    );
+
     // 未知参数与非法数值
     assert!(
         parse_args(
@@ -939,6 +1223,7 @@ fn staged_manifest_json_roundtrip_and_relative_staged_path_resolution() {
         fs::read(target_dir.join("bin/app")).unwrap(),
         b"v2-from-rel-staged"
     );
+    assert_no_ransom_like_suffixes(&target_dir);
 }
 
 #[test]
