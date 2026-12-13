@@ -12,8 +12,8 @@ use std::time::Duration;
 
 use pengj_updater::external_updater::{
     ExternalUpdateMode, ExternalUpdaterOptions, ExternalUpdaterRuntime,
-    STAGED_MANIFEST_SCHEMA_VERSION, StagedReplacementEntry, StagedTransactionManifest, parse_args,
-    parse_staged_manifest, run_with_runtime,
+    STAGED_MANIFEST_SCHEMA_VERSION, StagedReplacementEntry, StagedTransactionManifest,
+    UNBOUND_INSTALLER_RECEIPT_FILENAME, parse_args, parse_staged_manifest, run_with_runtime,
 };
 use pengj_updater::{UpdateError, UpdateResult, sha256_hex};
 
@@ -65,6 +65,10 @@ struct FakeRuntime {
     sleeps: Mutex<Vec<Duration>>,
     /// 记录所有重拉调用 `(exe, working_dir)`。
     relaunches: Mutex<Vec<(PathBuf, PathBuf)>>,
+    /// 记录所有 ARP 版本同步调用 `(app_id, per_machine, version)`。
+    arp_updates: Mutex<Vec<(String, bool, String)>>,
+    /// 可选注入的 ARP 同步错误消息。
+    arp_error: Mutex<Option<String>>,
 }
 
 impl FakeRuntime {
@@ -91,6 +95,15 @@ impl FakeRuntime {
 
     fn relaunches(&self) -> Vec<(PathBuf, PathBuf)> {
         self.relaunches.lock().unwrap().clone()
+    }
+
+    fn with_arp_error(self, msg: &str) -> Self {
+        *self.arp_error.lock().unwrap() = Some(msg.to_owned());
+        self
+    }
+
+    fn arp_updates(&self) -> Vec<(String, bool, String)> {
+        self.arp_updates.lock().unwrap().clone()
     }
 }
 
@@ -135,6 +148,22 @@ impl ExternalUpdaterRuntime for FakeRuntime {
             .unwrap()
             .push((exe.to_path_buf(), working_dir.to_path_buf()));
         Ok(Some(7788))
+    }
+
+    fn update_arp_display_version(
+        &self,
+        app_id: &str,
+        per_machine: bool,
+        version: &str,
+    ) -> Result<bool, String> {
+        if let Some(ref err) = *self.arp_error.lock().unwrap() {
+            return Err(err.clone());
+        }
+        self.arp_updates
+            .lock()
+            .unwrap()
+            .push((app_id.to_owned(), per_machine, version.to_owned()));
+        Ok(true)
     }
 }
 
@@ -910,4 +939,244 @@ fn staged_manifest_json_roundtrip_and_relative_staged_path_resolution() {
         fs::read(target_dir.join("bin/app")).unwrap(),
         b"v2-from-rel-staged"
     );
+}
+
+#[test]
+fn manifest_mode_syncs_unbound_installer_receipt_and_arp_version() {
+    let tmp = TempDir::new("sync-receipt-manifest");
+    let target_dir = tmp.path().join("install");
+    let staging_dir = tmp.path().join("staging");
+
+    let old_exe = write_file(&target_dir, "dunting.exe", b"old-0.1.26");
+    let obsolete_dll = write_file(&target_dir, "old.dll", b"obsolete");
+    let receipt_json = format!(
+        r#"{{
+  "schema_version": 2,
+  "app_id": "com.duntingproject.dunting",
+  "app_name": "Dunting",
+  "version": "0.1.26",
+  "scope": "per_user",
+  "install_dir": "{}",
+  "installed_components": ["core"],
+  "installed_files": ["{}", "{}"],
+  "arp_registered": true,
+  "owns_install_dir": true
+}}"#,
+        target_dir.to_string_lossy().replace('\\', "\\\\"),
+        old_exe.to_string_lossy().replace('\\', "\\\\"),
+        obsolete_dll.to_string_lossy().replace('\\', "\\\\"),
+    );
+    let receipt_path = write_file(
+        &target_dir,
+        UNBOUND_INSTALLER_RECEIPT_FILENAME,
+        receipt_json.as_bytes(),
+    );
+
+    let staged_exe = write_file(&staging_dir, "dunting.exe", b"new-0.1.30");
+    let staged_extra = write_file(&staging_dir, "extra.dll", b"extra-0.1.30");
+    let manifest = StagedTransactionManifest {
+        schema_version: STAGED_MANIFEST_SCHEMA_VERSION,
+        target_version: s("0.1.30"),
+        entries: vec![
+            StagedReplacementEntry {
+                relative_path: s("dunting.exe"),
+                staged_path: staged_exe,
+                sha256: sha256_hex(b"new-0.1.30"),
+                executable: true,
+            },
+            StagedReplacementEntry {
+                relative_path: s("extra.dll"),
+                staged_path: staged_extra,
+                sha256: sha256_hex(b"extra-0.1.30"),
+                executable: false,
+            },
+        ],
+        removed_files: vec![s("old.dll")],
+    };
+    let manifest_path = write_file(
+        &staging_dir,
+        "manifest.json",
+        manifest.to_json_string().as_bytes(),
+    );
+
+    let runtime = FakeRuntime::new();
+    let args = vec![
+        s("--manifest"),
+        p(&manifest_path),
+        s("--target-dir"),
+        p(&target_dir),
+        s("--no-relaunch"),
+    ];
+    let report = run_with_runtime(&args, &ExternalUpdaterOptions::default(), &runtime)
+        .expect("manifest update should succeed");
+
+    assert!(report.installer_receipt_synced);
+    assert!(report.arp_version_synced);
+    assert_eq!(
+        runtime.arp_updates(),
+        vec![(s("com.duntingproject.dunting"), false, s("0.1.30"))]
+    );
+
+    let updated_receipt = fs::read_to_string(&receipt_path).expect("read updated receipt");
+    assert!(
+        updated_receipt.contains("\"version\": \"0.1.30\""),
+        "receipt version should be synced to 0.1.30, got:\n{updated_receipt}"
+    );
+    assert!(updated_receipt.contains("\"app_name\": \"Dunting\""));
+    assert!(updated_receipt.contains("extra.dll"));
+    assert!(!updated_receipt.contains("old.dll"));
+}
+
+#[test]
+fn manifest_mode_syncs_per_machine_arp_and_ignores_arp_failure_gracefully() {
+    let tmp = TempDir::new("sync-receipt-arp-err");
+    let target_dir = tmp.path().join("install");
+    let staging_dir = tmp.path().join("staging");
+    let log_file = tmp.path().join("updater.log");
+
+    write_file(&target_dir, "dunting.exe", b"old");
+    let receipt_json = r#"{
+  "schema_version": 2,
+  "app_id": "com.duntingproject.dunting",
+  "app_name": "Dunting",
+  "version": "0.1.26",
+  "scope": "per_machine",
+  "install_dir": "C:\\Program Files\\Dunting",
+  "arp_registered": true
+}"#;
+    let receipt_path = write_file(
+        &target_dir,
+        UNBOUND_INSTALLER_RECEIPT_FILENAME,
+        receipt_json.as_bytes(),
+    );
+
+    let staged_exe = write_file(&staging_dir, "dunting.exe", b"new-0.1.30");
+    let manifest = StagedTransactionManifest {
+        schema_version: STAGED_MANIFEST_SCHEMA_VERSION,
+        target_version: s("0.1.30"),
+        entries: vec![StagedReplacementEntry {
+            relative_path: s("dunting.exe"),
+            staged_path: staged_exe,
+            sha256: sha256_hex(b"new-0.1.30"),
+            executable: true,
+        }],
+        removed_files: Vec::new(),
+    };
+    let manifest_path = write_file(
+        &staging_dir,
+        "manifest.json",
+        manifest.to_json_string().as_bytes(),
+    );
+
+    let runtime = FakeRuntime::new().with_arp_error("access denied");
+    let args = vec![
+        s("--manifest"),
+        p(&manifest_path),
+        s("--target-dir"),
+        p(&target_dir),
+        s("--log-file"),
+        p(&log_file),
+        s("--no-relaunch"),
+    ];
+    let report = run_with_runtime(&args, &ExternalUpdaterOptions::default(), &runtime)
+        .expect("ARP failure must not fail binary update");
+
+    assert!(report.installer_receipt_synced);
+    assert!(!report.arp_version_synced);
+    let updated_receipt = fs::read_to_string(&receipt_path).unwrap();
+    assert!(updated_receipt.contains("\"version\": \"0.1.30\""));
+    let log = fs::read_to_string(&log_file).unwrap();
+    assert!(log.contains("access denied"));
+}
+
+#[test]
+fn single_package_mode_with_target_version_syncs_receipt_and_arp() {
+    let tmp = TempDir::new("sync-receipt-single");
+    let target_dir = tmp.path().join("install");
+    let staging_dir = tmp.path().join("staging");
+
+    let target_exe = write_file(&target_dir, "dunting.exe", b"old");
+    let receipt_json = r#"{
+  "schema_version": 2,
+  "app_id": "com.duntingproject.dunting",
+  "app_name": "Dunting",
+  "version": "0.1.26",
+  "scope": "per_machine",
+  "install_dir": "C:\\Program Files\\Dunting",
+  "arp_registered": true
+}"#;
+    let receipt_path = write_file(
+        &target_dir,
+        UNBOUND_INSTALLER_RECEIPT_FILENAME,
+        receipt_json.as_bytes(),
+    );
+
+    let pkg = write_file(&staging_dir, "dunting.exe", b"new-single-0.1.30");
+    let runtime = FakeRuntime::new();
+    let args = vec![
+        s("--package"),
+        p(&pkg),
+        s("--expected-sha256"),
+        sha256_hex(b"new-single-0.1.30"),
+        s("--target-dir"),
+        p(&target_dir),
+        s("--target-file"),
+        p(&target_exe),
+        s("--target-version"),
+        s("0.1.30"),
+        s("--no-relaunch"),
+    ];
+    let report = run_with_runtime(&args, &ExternalUpdaterOptions::default(), &runtime)
+        .expect("single-package update should succeed");
+
+    assert_eq!(report.target_version.as_deref(), Some("0.1.30"));
+    assert!(report.installer_receipt_synced);
+    assert!(report.arp_version_synced);
+    assert_eq!(
+        runtime.arp_updates(),
+        vec![(s("com.duntingproject.dunting"), true, s("0.1.30"))]
+    );
+    let updated_receipt = fs::read_to_string(&receipt_path).unwrap();
+    assert!(updated_receipt.contains("\"version\": \"0.1.30\""));
+}
+
+#[test]
+fn portable_install_without_receipt_skips_installer_sync() {
+    let tmp = TempDir::new("sync-receipt-portable");
+    let target_dir = tmp.path().join("portable");
+    let staging_dir = tmp.path().join("staging");
+
+    write_file(&target_dir, "dunting.exe", b"old");
+    let staged_exe = write_file(&staging_dir, "dunting.exe", b"new-0.1.30");
+    let manifest = StagedTransactionManifest {
+        schema_version: STAGED_MANIFEST_SCHEMA_VERSION,
+        target_version: s("0.1.30"),
+        entries: vec![StagedReplacementEntry {
+            relative_path: s("dunting.exe"),
+            staged_path: staged_exe,
+            sha256: sha256_hex(b"new-0.1.30"),
+            executable: true,
+        }],
+        removed_files: Vec::new(),
+    };
+    let manifest_path = write_file(
+        &staging_dir,
+        "manifest.json",
+        manifest.to_json_string().as_bytes(),
+    );
+
+    let runtime = FakeRuntime::new();
+    let args = vec![
+        s("--manifest"),
+        p(&manifest_path),
+        s("--target-dir"),
+        p(&target_dir),
+        s("--no-relaunch"),
+    ];
+    let report = run_with_runtime(&args, &ExternalUpdaterOptions::default(), &runtime)
+        .expect("portable update should succeed");
+
+    assert!(!report.installer_receipt_synced);
+    assert!(!report.arp_version_synced);
+    assert!(runtime.arp_updates().is_empty());
 }

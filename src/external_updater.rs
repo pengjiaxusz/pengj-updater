@@ -26,6 +26,8 @@ use crate::layout::{FileReplacement, apply_file_transaction};
 
 /// 暂存多文件事务清单协议版本号。
 pub const STAGED_MANIFEST_SCHEMA_VERSION: u32 = 1;
+/// `unbound-installer` 落在安装根目录下的标准收据文件名。
+pub const UNBOUND_INSTALLER_RECEIPT_FILENAME: &str = ".unbound-installer-receipt.json";
 /// 等待宿主进程退出的默认超时时间（毫秒，60 秒）。
 pub const DEFAULT_WAIT_TIMEOUT_MS: u64 = 60_000;
 /// 文件占用预检默认最大重试次数。
@@ -348,6 +350,8 @@ pub struct ExternalUpdaterArgs {
     pub target_dir: PathBuf,
     /// 单包模式可选显式目标文件路径（`--target-file`）。
     pub target_file: Option<PathBuf>,
+    /// 单包模式或显式覆盖的目标版本号（`--target-version`，用于同步安装收据与 ARP 版本）。
+    pub target_version: Option<String>,
     /// 更新完成后重拉的宿主主程序路径（`--relaunch`）。
     pub relaunch: Option<PathBuf>,
     /// 是否禁用自动重拉（`--no-relaunch`）。
@@ -381,6 +385,10 @@ pub struct ExternalUpdaterReport {
     pub relaunch_pid: Option<u32>,
     /// 实际写入的日志文件路径（若指定了 `--log-file`）。
     pub log_file: Option<PathBuf>,
+    /// 是否成功将最新版本号同步回目标目录中的 `.unbound-installer-receipt.json`。
+    pub installer_receipt_synced: bool,
+    /// 是否成功将最新版本号同步回 Windows ARP 注册表 `DisplayVersion`。
+    pub arp_version_synced: bool,
 }
 
 /// 外部更新器高层运行时策略接缝。
@@ -401,6 +409,16 @@ pub trait ExternalUpdaterRuntime {
 
     /// 更新完成后拉起目标宿主可执行文件，返回可选子进程 PID。
     fn relaunch(&self, exe: &Path, working_dir: &Path) -> UpdateResult<Option<u32>>;
+
+    /// 更新 Windows ARP 卸载注册表项的 `DisplayVersion`（非 Windows 或未注册时返回 `Ok(false)`）。
+    fn update_arp_display_version(
+        &self,
+        _app_id: &str,
+        _per_machine: bool,
+        _version: &str,
+    ) -> Result<bool, String> {
+        Ok(false)
+    }
 }
 
 /// 操作系统原生外部更新器运行时实现。
@@ -434,6 +452,15 @@ impl ExternalUpdaterRuntime for SystemExternalUpdaterRuntime {
                 ))
             })?;
         Ok(Some(child.id()))
+    }
+
+    fn update_arp_display_version(
+        &self,
+        app_id: &str,
+        per_machine: bool,
+        version: &str,
+    ) -> Result<bool, String> {
+        system_update_arp_display_version(app_id, per_machine, version)
     }
 }
 
@@ -528,6 +555,7 @@ fn parse_outcome(args: &[String], options: &ExternalUpdaterOptions) -> UpdateRes
     let mut expected_sha256: Option<String> = None;
     let mut target_dir: Option<PathBuf> = None;
     let mut target_file: Option<PathBuf> = None;
+    let mut target_version: Option<String> = None;
     let mut relaunch: Option<PathBuf> = None;
     let mut no_relaunch = false;
     let mut log_file: Option<PathBuf> = None;
@@ -581,6 +609,15 @@ fn parse_outcome(args: &[String], options: &ExternalUpdaterOptions) -> UpdateRes
             }
             "--target-file" => {
                 target_file = Some(PathBuf::from(next_arg_value(args, &mut i, flag)?));
+            }
+            "--target-version" => {
+                let raw = next_arg_value(args, &mut i, flag)?.trim().to_owned();
+                if raw.is_empty() {
+                    return Err(UpdateError::ExternalUpdater(String::from(
+                        "--target-version must not be empty",
+                    )));
+                }
+                target_version = Some(raw);
             }
             "--relaunch" => {
                 relaunch = Some(PathBuf::from(next_arg_value(args, &mut i, flag)?));
@@ -675,6 +712,7 @@ fn parse_outcome(args: &[String], options: &ExternalUpdaterOptions) -> UpdateRes
         expected_sha256,
         target_dir,
         target_file,
+        target_version,
         relaunch,
         no_relaunch,
         log_file,
@@ -726,6 +764,7 @@ OPTIONS:
     --expected-sha256 <HEX>           Expected 64-char SHA-256 hex digest for --package
     --target-dir <DIR>                Target installation directory
     --target-file <PATH>              Explicit target file path for --package mode
+    --target-version <VER>            Target version string for installer metadata sync
     --relaunch <EXE>                  Host executable to relaunch after update
     --no-relaunch                     Disable relaunching after update
     --log-file <PATH>                 Log file path for structured diagnostics
@@ -838,18 +877,37 @@ fn run_pipeline(
         }
     };
 
-    // 4. 可选重拉宿主新主进程
+    // 4. 尽最大努力同步 unbound-installer 本地收据与 Windows ARP 注册表版本号（非致命）
+    let effective_version = applied
+        .target_version
+        .clone()
+        .or_else(|| args.target_version.clone());
+    let (installer_receipt_synced, arp_version_synced) = match effective_version.as_deref() {
+        Some(ver) if !ver.trim().is_empty() => sync_installer_metadata(
+            &args.target_dir,
+            ver.trim(),
+            &applied.replaced_paths,
+            &applied.removed_paths,
+            runtime,
+            logger,
+        ),
+        _ => (false, false),
+    };
+
+    // 5. 可选重拉宿主新主进程
     let (relaunched, relaunch_pid) = maybe_relaunch(args, runtime, logger)?;
 
     Ok(ExternalUpdaterReport {
         mode,
-        target_version: applied.target_version,
+        target_version: effective_version,
         replaced_paths: applied.replaced_paths,
         removed_paths: applied.removed_paths,
         occupancy_retries: applied.occupancy_retries,
         relaunched,
         relaunch_pid,
         log_file: args.log_file.clone(),
+        installer_receipt_synced,
+        arp_version_synced,
     })
 }
 
@@ -1470,4 +1528,286 @@ fn system_probe_file_writable(path: &Path) -> Result<(), String> {
 #[cfg(not(any(windows, unix)))]
 fn system_probe_file_writable(_path: &Path) -> Result<(), String> {
     Ok(())
+}
+
+/// 规范化路径用于收据 `installed_files` 去重比对（Windows 下忽略分隔符与 ASCII 大小写差异）。
+fn normalize_receipt_path_key(path: &Path) -> String {
+    let raw = path.to_string_lossy().replace('\\', "/");
+    if cfg!(windows) {
+        raw.to_ascii_lowercase()
+    } else {
+        raw
+    }
+}
+
+/// 在文件事务落盘成功后，尽最大努力同步目标目录中的 `.unbound-installer-receipt.json` 与 Windows ARP 版本号。
+///
+/// 便携版安装（无收据文件）时静默跳过；任何同步异常仅写告警日志，绝不回滚或失败已完成的二进制替换。
+fn sync_installer_metadata(
+    target_dir: &Path,
+    target_version: &str,
+    replaced_paths: &[PathBuf],
+    removed_paths: &[PathBuf],
+    runtime: &dyn ExternalUpdaterRuntime,
+    logger: &mut RunLogger,
+) -> (bool, bool) {
+    let receipt_path = target_dir.join(UNBOUND_INSTALLER_RECEIPT_FILENAME);
+    if !receipt_path.is_file() {
+        return (false, false);
+    }
+
+    let raw = match fs::read_to_string(&receipt_path) {
+        Ok(content) => content,
+        Err(err) => {
+            logger.warn(
+                "installer-sync",
+                &format!("failed to read `{}`: {err}", receipt_path.display()),
+            );
+            return (false, false);
+        }
+    };
+
+    let mut root = match parse_json(&raw) {
+        Ok(val) => val,
+        Err(err) => {
+            logger.warn(
+                "installer-sync",
+                &format!("failed to parse `{}`: {err}", receipt_path.display()),
+            );
+            return (false, false);
+        }
+    };
+
+    let JsonValue::Object(ref mut entries) = root else {
+        logger.warn(
+            "installer-sync",
+            &format!(
+                "receipt `{}` root is not a JSON object",
+                receipt_path.display()
+            ),
+        );
+        return (false, false);
+    };
+
+    let mut app_id: Option<String> = None;
+    let mut per_machine = false;
+    let mut arp_registered = false;
+    let mut version_updated = false;
+
+    let removed_keys: BTreeSet<String> = removed_paths
+        .iter()
+        .map(|p| normalize_receipt_path_key(p))
+        .collect();
+
+    for (key, value) in entries.iter_mut() {
+        match key.as_str() {
+            "app_id" => {
+                if let JsonValue::String(s) = value
+                    && !s.trim().is_empty()
+                {
+                    app_id = Some(s.trim().to_owned());
+                }
+            }
+            "scope" => {
+                if let JsonValue::String(s) = value {
+                    per_machine = s.eq_ignore_ascii_case("per_machine");
+                }
+            }
+            "arp_registered" => {
+                if let JsonValue::Bool(b) = value {
+                    arp_registered = *b;
+                }
+            }
+            "version" => {
+                *value = JsonValue::String(target_version.to_owned());
+                version_updated = true;
+            }
+            "installed_files" => {
+                if let JsonValue::Array(items) = value {
+                    if !removed_keys.is_empty() {
+                        items.retain(|item| match item {
+                            JsonValue::String(existing) => !removed_keys
+                                .contains(&normalize_receipt_path_key(Path::new(existing))),
+                            _ => true,
+                        });
+                    }
+                    let mut existing_keys: BTreeSet<String> = items
+                        .iter()
+                        .filter_map(|item| match item {
+                            JsonValue::String(s) => Some(normalize_receipt_path_key(Path::new(s))),
+                            _ => None,
+                        })
+                        .collect();
+                    for replaced in replaced_paths {
+                        let key_norm = normalize_receipt_path_key(replaced);
+                        if existing_keys.insert(key_norm) {
+                            items.push(JsonValue::String(replaced.to_string_lossy().into_owned()));
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if !version_updated {
+        entries.push((
+            String::from("version"),
+            JsonValue::String(target_version.to_owned()),
+        ));
+    }
+
+    let serialized = root.to_pretty_string();
+    let seq = BACKUP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = target_dir.join(format!(
+        "{UNBOUND_INSTALLER_RECEIPT_FILENAME}.tmp.{}.{seq}",
+        std::process::id()
+    ));
+
+    let receipt_synced = match fs::write(&tmp_path, serialized.as_bytes())
+        .and_then(|()| fs::rename(&tmp_path, &receipt_path))
+    {
+        Ok(()) => {
+            logger.info(
+                "installer-sync",
+                &format!(
+                    "synced `{}` version to {target_version}",
+                    receipt_path.display()
+                ),
+            );
+            true
+        }
+        Err(err) => {
+            let _ = fs::remove_file(&tmp_path);
+            logger.warn(
+                "installer-sync",
+                &format!(
+                    "failed to atomically update `{}`: {err}",
+                    receipt_path.display()
+                ),
+            );
+            false
+        }
+    };
+
+    let arp_synced = if arp_registered && let Some(ref id) = app_id {
+        match runtime.update_arp_display_version(id, per_machine, target_version) {
+            Ok(true) => {
+                logger.info(
+                    "installer-sync",
+                    &format!(
+                        "synced Windows ARP DisplayVersion for `{id}` (per_machine={per_machine}) to {target_version}"
+                    ),
+                );
+                true
+            }
+            Ok(false) => false,
+            Err(err) => {
+                logger.warn(
+                    "installer-sync",
+                    &format!("failed to sync Windows ARP DisplayVersion for `{id}`: {err}"),
+                );
+                false
+            }
+        }
+    } else {
+        false
+    };
+
+    (receipt_synced, arp_synced)
+}
+
+#[cfg(windows)]
+fn system_update_arp_display_version(
+    app_id: &str,
+    per_machine: bool,
+    version: &str,
+) -> Result<bool, String> {
+    use std::os::windows::ffi::OsStrExt;
+
+    const HKEY_CURRENT_USER: isize = -2_147_483_647;
+    const HKEY_LOCAL_MACHINE: isize = -2_147_483_646;
+    const KEY_SET_VALUE: u32 = 0x0002;
+    const REG_SZ: u32 = 1;
+    const ERROR_SUCCESS: i32 = 0;
+    const ERROR_FILE_NOT_FOUND: i32 = 2;
+
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn RegOpenKeyExW(
+            hkey: isize,
+            sub_key: *const u16,
+            options: u32,
+            sam_desired: u32,
+            result: *mut isize,
+        ) -> i32;
+        fn RegSetValueExW(
+            hkey: isize,
+            value_name: *const u16,
+            reserved: u32,
+            value_type: u32,
+            data: *const u8,
+            cb_data: u32,
+        ) -> i32;
+        fn RegCloseKey(hkey: isize) -> i32;
+    }
+
+    let root = if per_machine {
+        HKEY_LOCAL_MACHINE
+    } else {
+        HKEY_CURRENT_USER
+    };
+    let subkey = format!("Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{app_id}");
+    let subkey_wide: Vec<u16> = std::ffi::OsStr::new(&subkey)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let value_name_wide: Vec<u16> = std::ffi::OsStr::new("DisplayVersion")
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let value_data_wide: Vec<u16> = std::ffi::OsStr::new(version)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let cb_data = u32::try_from(value_data_wide.len().saturating_mul(2))
+        .map_err(|_| String::from("DisplayVersion exceeds u32 byte length"))?;
+
+    // 安全说明：打开已存在的 Windows ARP 卸载注册表键并仅更新 DisplayVersion 字符串值，退出前关闭句柄。
+    unsafe {
+        let mut hkey: isize = 0;
+        let open_status = RegOpenKeyExW(root, subkey_wide.as_ptr(), 0, KEY_SET_VALUE, &mut hkey);
+        if open_status == ERROR_FILE_NOT_FOUND {
+            return Ok(false);
+        }
+        if open_status != ERROR_SUCCESS {
+            return Err(format!(
+                "RegOpenKeyExW failed with win32 error {open_status}"
+            ));
+        }
+        let set_status = RegSetValueExW(
+            hkey,
+            value_name_wide.as_ptr(),
+            0,
+            REG_SZ,
+            value_data_wide.as_ptr().cast::<u8>(),
+            cb_data,
+        );
+        RegCloseKey(hkey);
+        if set_status != ERROR_SUCCESS {
+            return Err(format!(
+                "RegSetValueExW failed with win32 error {set_status}"
+            ));
+        }
+        Ok(true)
+    }
+}
+
+#[cfg(not(windows))]
+fn system_update_arp_display_version(
+    _app_id: &str,
+    _per_machine: bool,
+    _version: &str,
+) -> Result<bool, String> {
+    Ok(false)
 }
