@@ -55,8 +55,9 @@ pub use error::{UpdateError, UpdateResult};
 pub use external_updater::{
     DEFAULT_LOCK_RETRY_COUNT, DEFAULT_LOCK_RETRY_INTERVAL_MS, DEFAULT_WAIT_TIMEOUT_MS,
     ExternalUpdateMode, ExternalUpdaterArgs, ExternalUpdaterOptions, ExternalUpdaterReport,
-    ExternalUpdaterRuntime, STAGED_MANIFEST_SCHEMA_VERSION, StagedReplacementEntry, UNBOUND_INSTALLER_RECEIPT_FILENAME,
-    StagedTransactionManifest, SystemExternalUpdaterRuntime, parse_staged_manifest,
+    ExternalUpdaterRuntime, STAGED_MANIFEST_SCHEMA_VERSION, StagedReplacementEntry,
+    StagedTransactionManifest, SystemExternalUpdaterRuntime, UNBOUND_INSTALLER_RECEIPT_FILENAME,
+    parse_staged_manifest,
 };
 pub use layout::{
     AtomicTransactionResult, ExternalUpdaterHandoff, ExternalUpdaterSpec, FileReplacement,

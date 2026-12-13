@@ -1530,7 +1530,6 @@ fn system_probe_file_writable(_path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-
 /// 规范化路径用于收据 `installed_files` 去重比对（Windows 下忽略分隔符与 ASCII 大小写差异）。
 fn normalize_receipt_path_key(path: &Path) -> String {
     let raw = path.to_string_lossy().replace('\\', "/");
@@ -1562,10 +1561,7 @@ fn sync_installer_metadata(
         Err(err) => {
             logger.warn(
                 "installer-sync",
-                &format!(
-                    "failed to read `{}`: {err}",
-                    receipt_path.display()
-                ),
+                &format!("failed to read `{}`: {err}", receipt_path.display()),
             );
             return (false, false);
         }
@@ -1576,10 +1572,7 @@ fn sync_installer_metadata(
         Err(err) => {
             logger.warn(
                 "installer-sync",
-                &format!(
-                    "failed to parse `{}`: {err}",
-                    receipt_path.display()
-                ),
+                &format!("failed to parse `{}`: {err}", receipt_path.display()),
             );
             return (false, false);
         }
@@ -1633,9 +1626,8 @@ fn sync_installer_metadata(
                 if let JsonValue::Array(items) = value {
                     if !removed_keys.is_empty() {
                         items.retain(|item| match item {
-                            JsonValue::String(existing) => {
-                                !removed_keys.contains(&normalize_receipt_path_key(Path::new(existing)))
-                            }
+                            JsonValue::String(existing) => !removed_keys
+                                .contains(&normalize_receipt_path_key(Path::new(existing))),
                             _ => true,
                         });
                     }
@@ -1649,9 +1641,7 @@ fn sync_installer_metadata(
                     for replaced in replaced_paths {
                         let key_norm = normalize_receipt_path_key(replaced);
                         if existing_keys.insert(key_norm) {
-                            items.push(JsonValue::String(
-                                replaced.to_string_lossy().into_owned(),
-                            ));
+                            items.push(JsonValue::String(replaced.to_string_lossy().into_owned()));
                         }
                     }
                 }
@@ -1700,9 +1690,7 @@ fn sync_installer_metadata(
         }
     };
 
-    let arp_synced = if arp_registered
-        && let Some(ref id) = app_id
-    {
+    let arp_synced = if arp_registered && let Some(ref id) = app_id {
         match runtime.update_arp_display_version(id, per_machine, target_version) {
             Ok(true) => {
                 logger.info(
@@ -1717,9 +1705,7 @@ fn sync_installer_metadata(
             Err(err) => {
                 logger.warn(
                     "installer-sync",
-                    &format!(
-                        "failed to sync Windows ARP DisplayVersion for `{id}`: {err}"
-                    ),
+                    &format!("failed to sync Windows ARP DisplayVersion for `{id}`: {err}"),
                 );
                 false
             }

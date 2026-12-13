@@ -12,8 +12,8 @@ use std::time::Duration;
 
 use pengj_updater::external_updater::{
     ExternalUpdateMode, ExternalUpdaterOptions, ExternalUpdaterRuntime,
-    STAGED_MANIFEST_SCHEMA_VERSION, StagedReplacementEntry, UNBOUND_INSTALLER_RECEIPT_FILENAME, StagedTransactionManifest, parse_args,
-    parse_staged_manifest, run_with_runtime,
+    STAGED_MANIFEST_SCHEMA_VERSION, StagedReplacementEntry, StagedTransactionManifest,
+    UNBOUND_INSTALLER_RECEIPT_FILENAME, parse_args, parse_staged_manifest, run_with_runtime,
 };
 use pengj_updater::{UpdateError, UpdateResult, sha256_hex};
 
@@ -940,7 +940,6 @@ fn staged_manifest_json_roundtrip_and_relative_staged_path_resolution() {
         b"v2-from-rel-staged"
     );
 }
-
 
 #[test]
 fn manifest_mode_syncs_unbound_installer_receipt_and_arp_version() {
