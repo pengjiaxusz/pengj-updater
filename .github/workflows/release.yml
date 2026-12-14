@@ -5,9 +5,10 @@ on:
   workflow_dispatch:
     inputs:
       tag_name:
-        description: "目标发布版本标签（如 v0.2.0，缺省前导 v 时自动补全）"
-        required: true
+        description: "目标发布版本标签（默认 auto 自动计算下一个补丁版本 vX.Y.(Z+1)，也可手动指定如 v0.1.0 或 0.1.0）"
+        required: false
         type: string
+        default: "auto"
       prerelease:
         description: "是否强制标记为预发布（tag 含 '-' 时也会自动标记）"
         required: false
@@ -51,14 +52,64 @@ jobs:
         run: |
           set -euo pipefail
           RAW_TAG="$(printf '%s' "$INPUT_TAG" | tr -d '[:space:]')"
-          if [ -z "$RAW_TAG" ]; then
-            echo "::error::必须提供非空的 tag_name 参数（例如 v0.2.0）。"
-            exit 1
+          RAW_TAG_LOWER="$(printf '%s' "$RAW_TAG" | tr '[:upper:]' '[:lower:]')"
+          if [ -z "$RAW_TAG_LOWER" ] || [ "$RAW_TAG_LOWER" = "auto" ]; then
+            TAG="$(python3 - << 'PYEOF'
+          import base64, json, os, re, subprocess, tomllib
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          target_ref = (os.environ.get("INPUT_TARGET_REF") or os.environ.get("TARGET_REF") or os.environ.get("GITHUB_SHA") or "").strip()
+          semver_re = re.compile(r"^v(\d+)\.(\d+)\.(\d+)$")
+          versions = []
+
+          def gh_json(endpoint):
+              res = subprocess.run(["gh", "api", endpoint], capture_output=True, text=True)
+              if res.returncode != 0 or not res.stdout.strip():
+                  return None
+              return json.loads(res.stdout)
+
+          refs = gh_json(f"repos/{repo}/git/matching-refs/tags/v")
+          if isinstance(refs, list):
+              for item in refs:
+                  ref = str((item or {}).get("ref") or "")
+                  if ref.startswith("refs/tags/"):
+                      m = semver_re.match(ref[len("refs/tags/"):])
+                      if m:
+                          versions.append((int(m.group(1)), int(m.group(2)), int(m.group(3))))
+
+          releases = gh_json(f"repos/{repo}/releases?per_page=100")
+          if isinstance(releases, list):
+              for rel in releases:
+                  if not isinstance(rel, dict) or rel.get("draft", False):
+                      continue
+                  m = semver_re.match(str(rel.get("tag_name") or "").strip())
+                  if m:
+                      versions.append((int(m.group(1)), int(m.group(2)), int(m.group(3))))
+
+          if versions:
+              major, minor, patch = max(versions)
+              print(f"v{major}.{minor}.{patch + 1}")
+          else:
+              fallback = "0.1.0"
+              endpoint = f"repos/{repo}/contents/Cargo.toml" + (f"?ref={target_ref}" if target_ref else "")
+              cargo_obj = gh_json(endpoint)
+              if isinstance(cargo_obj, dict) and cargo_obj.get("content"):
+                  doc = tomllib.loads(base64.b64decode(cargo_obj["content"]).decode("utf-8"))
+                  ver = str((doc.get("package") or {}).get("version") or "").strip()
+                  if not ver:
+                      ver = str(((doc.get("workspace") or {}).get("package") or {}).get("version") or "").strip()
+                  if ver:
+                      fallback = ver.lstrip("v")
+              print(f"v{fallback}")
+          PYEOF
+          )"
+            echo "自动计算下一个补丁版本: $TAG"
+          else
+            case "$RAW_TAG" in
+              v*) TAG="$RAW_TAG" ;;
+              *)  TAG="v$RAW_TAG" ;;
+            esac
           fi
-          case "$RAW_TAG" in
-            v*) TAG="$RAW_TAG" ;;
-            *)  TAG="v$RAW_TAG" ;;
-          esac
 
           EXTRA_ARGS=()
           if [ "$FORCE_PRERELEASE" = "true" ] || echo "$TAG" | grep -q '-'; then
