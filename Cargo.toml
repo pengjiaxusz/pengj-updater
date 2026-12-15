@@ -10,20 +10,3 @@ keywords = ["updater", "self-update", "sha256", "semver", "cli"]
 categories = ["command-line-utilities", "development-tools"]
 
 [dependencies]
-
-# 对齐 dev/test 编译档：工作区 crate 保持 opt-level = 0 与行号表；第三方依赖统一 opt-level = 2、debug = 0，消除重复编译与巨型 PDB。
-[profile.dev]
-debug = "line-tables-only"
-opt-level = 0
-
-[profile.dev.package."*"]
-opt-level = 2
-debug = 0
-
-[profile.test]
-debug = "line-tables-only"
-opt-level = 0
-
-[profile.test.package."*"]
-opt-level = 2
-debug = 0
