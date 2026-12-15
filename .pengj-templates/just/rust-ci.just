@@ -13,8 +13,11 @@ test-part NAME *ARGS:
 
 # 按需测试：基于 Cargo 反向依赖图自动只跑受本地改动影响的分区（支持 --dry-run / --base <ref> / --with-doc）
 [windows]
+test-pr *ARGS:
+    @pengj-templates-cli test-part affected --dir . --profile pr {{ARGS}}
+
 test-affected *ARGS:
-    @pengj-templates-cli test-part affected --dir . --profile fast {{ARGS}}
+    @pengj-templates-cli test-part affected --dir . --profile pr {{ARGS}}
 [unix]
 test-affected *ARGS:
-    @pengj-templates-cli test-part affected --dir . --profile fast {{ARGS}}
+    @pengj-templates-cli test-part affected --dir . --profile pr {{ARGS}}
