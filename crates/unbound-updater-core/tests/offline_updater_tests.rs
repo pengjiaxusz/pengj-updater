@@ -8,7 +8,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use pengj_updater::{
+use unbound_updater_core::{
     CHECKSUM_MANIFEST_NAME, ChecksumVerifier, ExternalUpdaterSpec, InstallLayout,
     MemoryArchiveExtractor, MemoryReleaseSource, PlatformTarget, ReleaseChannel, ReleaseMetadata,
     SemVer, UpdateConfig, UpdateError, UpdaterEngine, VersionPolicy, cleanup_old_backups,

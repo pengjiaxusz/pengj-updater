@@ -1,12 +1,47 @@
-[package]
-name = "pengj-updater"
+[workspace]
+resolver = "3"
+members = [
+    "crates/unbound-updater-core",
+    "crates/unbound-updater",
+    "crates/unbound-updater-cli",
+]
+
+[workspace.package]
 version = "0.1.0"
 edition = "2024"
-description = "零重型依赖的跨平台 Rust 自更新引擎，支持多安装布局原子替换、SHA-256 校验与失败自动回滚"
-license = "MIT"
-repository = "https://github.com/pengjiaxusz/pengj-updater"
-readme = "README.md"
-keywords = ["updater", "self-update", "sha256", "semver", "cli"]
-categories = ["command-line-utilities", "development-tools"]
+rust-version = "1.88"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/unbound-ui/unbound-updater"
+authors = ["Unbound UI Contributors"]
 
-[dependencies]
+[workspace.dependencies]
+unbound-updater-core = { path = "crates/unbound-updater-core" }
+ed25519-dalek = { version = "2", default-features = false, features = ["std"] }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "default-tls", "socks", "system-proxy"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+toml = "0.8"
+flate2 = "1.1"
+url = "2"
+windows = { version = "0.62.2", features = [
+    "Win32_Foundation",
+    "Win32_System_Registry",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[profile.dev]
+debug = "line-tables-only"
+opt-level = 0
+
+[profile.dev.package."*"]
+opt-level = 2
+debug = 0
+
+[profile.test]
+debug = "line-tables-only"
+opt-level = 0
+
+[profile.test.package."*"]
+opt-level = 2
+debug = 0

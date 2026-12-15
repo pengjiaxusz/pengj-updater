@@ -38,4 +38,4 @@ fallback_partition = "core"
 [[partition]]
 name = "core"
 description = "自更新核心引擎离线确定性单元测试"
-packages = ["pengj-updater"]
+packages = ["unbound-updater-core", "unbound-updater", "unbound-updater-cli"]

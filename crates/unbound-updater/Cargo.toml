@@ -1,0 +1,24 @@
+[package]
+name = "unbound-updater"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "UI-agnostic Layer 2 incremental updater coordinator, shared network profile, Ed25519 signature verification, and URL mirror transport"
+keywords = ["updater", "self-update", "mirror", "ed25519", "delta"]
+categories = ["network-programming", "development-tools"]
+
+[dependencies]
+unbound-updater-core.workspace = true
+ed25519-dalek.workspace = true
+reqwest = { workspace = true, features = ["system-proxy"] }
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+flate2.workspace = true
+url.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows.workspace = true

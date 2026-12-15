@@ -1,7 +1,7 @@
 {
   "tool": "pengj-templates",
   "version": "0.98.1",
-  "project_name": "pengj-updater",
+  "project_name": "unbound-updater",
   "layers": [
     "common",
     "gate",
