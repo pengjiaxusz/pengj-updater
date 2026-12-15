@@ -119,7 +119,7 @@ pub struct GitHubReleaseSource {
 impl Default for GitHubReleaseSource {
     fn default() -> Self {
         Self {
-            user_agent: String::from("pengj-updater"),
+            user_agent: String::from("unbound-updater"),
             connect_timeout_secs: 15,
             metadata_timeout_secs: 30,
             download_timeout_secs: 300,

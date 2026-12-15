@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use pengj_updater::{
+use unbound_updater_core::{
     DEFAULT_PATCH_THRESHOLD, DELTA_ALGORITHM_V1, FileReplacement, ManifestSignatureVerifier,
     MemoryReleaseSource, PackManifestOptions, PlanAction, UpdateError, UpdateManifest,
     UpdateResult, apply_delta, apply_file_transaction, apply_manifest_update, compress_bytes,
@@ -503,7 +503,7 @@ fn manifest_rejects_path_traversal_duplicates_and_supports_signature_hook() {
 
 #[test]
 fn cli_end_to_end_pack_verify_and_delta_roundtrip() {
-    let bin = env!("CARGO_BIN_EXE_pengj-updater");
+    let bin = env!("CARGO_BIN_EXE_unbound-updater");
     let tmp = TempDir::new("cli-e2e");
     let v1_root = tmp.path().join("v1");
     let v2_root = tmp.path().join("v2");
@@ -665,7 +665,7 @@ fn cli_end_to_end_pack_verify_and_delta_roundtrip() {
 #[test]
 fn cli_decompress_roundtrips_pjlz_and_rejects_corrupted_inputs() {
     let tmp = TempDir::new("cli-decompress");
-    let bin = env!("CARGO_BIN_EXE_pengj-updater");
+    let bin = env!("CARGO_BIN_EXE_unbound-updater");
 
     // 1. --help 入口可用且展示 decompress 用法
     let help_top = Command::new(bin)
@@ -680,7 +680,9 @@ fn cli_decompress_roundtrips_pjlz_and_rejects_corrupted_inputs() {
         .output()
         .expect("run decompress --help");
     assert!(help_sub.status.success());
-    assert!(String::from_utf8_lossy(&help_sub.stdout).contains("USAGE: pengj-updater decompress"));
+    assert!(
+        String::from_utf8_lossy(&help_sub.stdout).contains("USAGE: unbound-updater decompress")
+    );
 
     // 2. 构造确定性压缩载荷并用位置参数解压（验证自动创建嵌套父目录）
     let mut payload = Vec::new();

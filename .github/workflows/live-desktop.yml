@@ -85,7 +85,7 @@ jobs:
       os_mode: ${{ inputs.os_mode || 'linux' }}
       enable_desktop: ${{ inputs.enable_desktop || '' }}
       runner: ${{ inputs.runner || '' }}
-      project_slug: pengj-updater
+      project_slug: unbound-updater
       rust_toolchain: ${{ inputs.rust_toolchain || '' }}
       submodules: "false"
       setup_rust: ${{ inputs.setup_rust || 'auto' }}

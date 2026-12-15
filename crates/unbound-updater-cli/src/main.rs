@@ -1,4 +1,4 @@
-//! `pengj-updater` 轻量离线打包、校验与二进制差分 CLI 工具。
+//! `unbound-updater` 轻量离线打包、校验与二进制差分 CLI 工具。
 //!
 //! 供 CI 发布流水线与本地打包工具直接调用，提供：
 //! - `pack-manifest`：扫描应用目录并结合历史清单/基线产出 `update-manifest.json`、单文件资产与差分补丁；
@@ -12,7 +12,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use pengj_updater::{
+use unbound_updater_core::{
     ChecksumVerifier, DEFAULT_MAX_OUTPUT_BYTES, DEFAULT_PATCH_THRESHOLD, FullPackage,
     PackManifestOptions, UpdateError, UpdateManifest, UpdateResult, apply_delta, decompress_bytes,
     generate_delta, generate_delta_with_threshold, pack_manifest, plan_update, sha256_hex,
@@ -20,10 +20,10 @@ use pengj_updater::{
 };
 
 const USAGE: &str = "\
-pengj-updater - Delta update manifest packer, verifier, and binary diff CLI
+unbound-updater - Delta update manifest packer, verifier, and binary diff CLI
 
 USAGE:
-    pengj-updater <COMMAND> [OPTIONS]
+    unbound-updater <COMMAND> [OPTIONS]
 
 COMMANDS:
     pack-manifest    Scan an app root and emit update-manifest.json, file assets, and deltas
@@ -62,7 +62,7 @@ fn run(args: &[String]) -> UpdateResult<()> {
             Ok(())
         }
         "-V" | "--version" => {
-            println!("pengj-updater {}", env!("CARGO_PKG_VERSION"));
+            println!("unbound-updater {}", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
         "pack-manifest" => cmd_pack_manifest(&args[1..]),
@@ -90,7 +90,7 @@ fn cmd_pack_manifest(args: &[String]) -> UpdateResult<()> {
         match flag {
             "-h" | "--help" => {
                 println!(
-                    "USAGE: pengj-updater pack-manifest --root <DIR> --version <VER> --platform <PLAT> --asset-base-url <URL> --out-dir <DIR> [OPTIONS]"
+                    "USAGE: unbound-updater pack-manifest --root <DIR> --version <VER> --platform <PLAT> --asset-base-url <URL> --out-dir <DIR> [OPTIONS]"
                 );
                 return Ok(());
             }
@@ -227,7 +227,7 @@ fn cmd_verify_manifest(args: &[String]) -> UpdateResult<()> {
         match flag {
             "-h" | "--help" => {
                 println!(
-                    "USAGE: pengj-updater verify-manifest --manifest <PATH> [--assets-dir <DIR>] [--app-dir <DIR>] [--current-version <VER>]"
+                    "USAGE: unbound-updater verify-manifest --manifest <PATH> [--assets-dir <DIR>] [--app-dir <DIR>] [--current-version <VER>]"
                 );
                 return Ok(());
             }
@@ -304,7 +304,7 @@ fn cmd_generate_delta(args: &[String]) -> UpdateResult<()> {
         match flag {
             "-h" | "--help" => {
                 println!(
-                    "USAGE: pengj-updater generate-delta --old <PATH> --new <PATH> --out <PATH> [--threshold <0..=1>]"
+                    "USAGE: unbound-updater generate-delta --old <PATH> --new <PATH> --out <PATH> [--threshold <0..=1>]"
                 );
                 return Ok(());
             }
@@ -384,7 +384,7 @@ fn cmd_apply_delta(args: &[String]) -> UpdateResult<()> {
         match flag {
             "-h" | "--help" => {
                 println!(
-                    "USAGE: pengj-updater apply-delta --old <PATH> --patch <PATH> --out <PATH> [--expected-sha256 <HEX>]"
+                    "USAGE: unbound-updater apply-delta --old <PATH> --patch <PATH> --out <PATH> [--expected-sha256 <HEX>]"
                 );
                 return Ok(());
             }
@@ -444,7 +444,7 @@ fn cmd_decompress(args: &[String]) -> UpdateResult<()> {
         match arg {
             "-h" | "--help" => {
                 println!(
-                    "USAGE: pengj-updater decompress <INPUT> <OUTPUT> [--expected-sha256 <HEX>] [--max-bytes <BYTES>]\n       pengj-updater decompress --in <PATH> --out <PATH> [--expected-sha256 <HEX>] [--max-bytes <BYTES>]"
+                    "USAGE: unbound-updater decompress <INPUT> <OUTPUT> [--expected-sha256 <HEX>] [--max-bytes <BYTES>]\n       unbound-updater decompress --in <PATH> --out <PATH> [--expected-sha256 <HEX>] [--max-bytes <BYTES>]"
                 );
                 return Ok(());
             }

@@ -1,0 +1,16 @@
+[package]
+name = "unbound-updater-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Zero-dependency CLI for delta update manifest packing, verification, binary diffing, and PJLZ1 decompression"
+
+[[bin]]
+name = "unbound-updater"
+path = "src/main.rs"
+
+[dependencies]
+unbound-updater-core.workspace = true

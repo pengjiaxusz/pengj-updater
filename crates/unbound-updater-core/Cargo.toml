@@ -1,0 +1,13 @@
+[package]
+name = "unbound-updater-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Zero-dependency cross-platform Rust self-update core engine, binary delta, and external updater runner"
+keywords = ["updater", "self-update", "sha256", "semver", "delta"]
+categories = ["command-line-utilities", "development-tools"]
+
+[dependencies]

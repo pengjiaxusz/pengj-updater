@@ -25,7 +25,7 @@ jobs:
   sweep:
     uses: pengjiaxusz/pengj-templates/.github/workflows/scheduled-full-sweep-reusable.yml@main
     with:
-      project_slug: pengj-updater
+      project_slug: unbound-updater
       default_branch: main
       submodules: false
       force: ${{ inputs.force || false }}

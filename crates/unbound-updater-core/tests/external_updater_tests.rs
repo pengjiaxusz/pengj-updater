@@ -12,12 +12,12 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use pengj_updater::external_updater::{
+use unbound_updater_core::external_updater::{
     ExternalUpdateMode, ExternalUpdaterOptions, ExternalUpdaterRuntime,
     STAGED_MANIFEST_SCHEMA_VERSION, StagedReplacementEntry, StagedTransactionManifest,
     UNBOUND_INSTALLER_RECEIPT_FILENAME, parse_args, parse_staged_manifest, run_with_runtime,
 };
-use pengj_updater::{
+use unbound_updater_core::{
     CROSS_DEVICE_STAGING_DIR_NAME, FALLBACK_ROLLBACK_DIR_NAME, UpdateError, UpdateResult,
     cleanup_rollback_backups, cleanup_stale_backup_dirs, sha256_hex,
 };

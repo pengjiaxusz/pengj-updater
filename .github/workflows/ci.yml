@@ -28,7 +28,7 @@ jobs:
   rust-ci:
     uses: pengjiaxusz/pengj-templates/.github/workflows/rust-ci-reusable.yml@main
     with:
-      project_slug: pengj-updater
+      project_slug: unbound-updater
       rust_toolchain: ""
       submodules: false
       jobs: ${{ inputs.jobs || '' }}

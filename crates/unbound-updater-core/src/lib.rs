@@ -1,4 +1,4 @@
-//! # pengj-updater
+//! # unbound-updater-core
 //!
 //! 零重型依赖的跨平台 Rust 自更新核心引擎。
 //!
@@ -11,16 +11,16 @@
 //! ## 离线快速示例
 //!
 //! ```rust
-//! use pengj_updater::{
+//! use unbound_updater_core::{
 //!     MemoryArchiveExtractor, MemoryReleaseSource, ReleaseMetadata, UpdaterEngine, VersionPolicy,
 //! };
 //!
-//! let release = ReleaseMetadata::github("pengjiaxusz/pengj-updater", "v0.2.0", false).unwrap();
+//! let release = ReleaseMetadata::github("unbound-ui/unbound-updater", "v0.2.0", false).unwrap();
 //! let source = MemoryReleaseSource::new().with_release(release);
 //! let engine = UpdaterEngine::new(source, MemoryArchiveExtractor::new());
 //!
 //! let report = engine
-//!     .check("pengjiaxusz/pengj-updater", "0.1.0", &VersionPolicy::stable())
+//!     .check("unbound-ui/unbound-updater", "0.1.0", &VersionPolicy::stable())
 //!     .unwrap();
 //! assert!(report.update_available);
 //! assert_eq!(report.latest_tag, "v0.2.0");
