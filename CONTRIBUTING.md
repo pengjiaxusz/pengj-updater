@@ -1,10 +1,10 @@
 <!-- PENGJ_TEMPLATE_START -->
-# pengj-updater 贡献指南
+# unbound-updater 贡献指南
 
 ## 1. 克隆仓库
 
 ```sh
-git clone https://github.com/pengjiaxusz/pengj-updater.git
+git clone https://github.com/unbound-ui/unbound-updater.git
 ```
 
 ## 2. 环境准备与自检

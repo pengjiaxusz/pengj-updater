@@ -9,7 +9,7 @@ build *ARGS:
 
 # 检查（clippy 全开）
 check *ARGS:
-    cargo clippy --all-targets --all-features -- -D warnings {{ARGS}}
+    cargo clippy --no-deps --all-targets --all-features -- -D warnings {{ARGS}}
 
 # 测试（cargo-nextest）
 test *ARGS:
