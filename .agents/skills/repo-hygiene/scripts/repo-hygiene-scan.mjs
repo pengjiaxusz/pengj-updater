@@ -17,7 +17,11 @@ export const DEFAULT_EXCLUDE_BRANCH_PREFIXES = [
   "assets/",
 ];
 export const DEFAULT_EXCLUDE_BRANCH_NAMES = ["prototype", "research"];
-export const DEFAULT_IGNORE_ISSUE_TITLE_PREFIXES = ["[Visual Status]"];
+export const DEFAULT_IGNORE_ISSUE_TITLE_PREFIXES = [
+  "[Visual Status]",
+  "[Visual Board]",
+];
+export const DEFAULT_IGNORE_ISSUE_LABELS = ["visual-board"];
 export const CI_RED_LABEL = "ci:main-red";
 
 const MANAGED_EXACT_LABELS = new Set([
@@ -218,6 +222,38 @@ export function hasManagedLabel(labels = []) {
   return false;
 }
 
+export function extractIssueNumberFromBranchName(branchName) {
+  const name = String(branchName || "").trim();
+  if (!name) return null;
+  const prefixed = name.match(/(?:^|[/_.-])(?:dt|uui|dunting)-(\d+)(?:$|[/_.-])/i);
+  if (prefixed) {
+    const n = Number(prefixed[1]);
+    return Number.isInteger(n) && n > 0 ? n : null;
+  }
+  const trailing = name.match(/(?:^|[/_.-])(\d+)$/);
+  if (trailing) {
+    const n = Number(trailing[1]);
+    return Number.isInteger(n) && n > 0 ? n : null;
+  }
+  return null;
+}
+
+export function buildBatchIssuesQuery(issueNumbers) {
+  const unique = Array.from(
+    new Set(
+      (issueNumbers || []).filter((n) => Number.isInteger(n) && n > 0)
+    )
+  ).sort((a, b) => a - b);
+  if (unique.length === 0) return null;
+  const fields = unique
+    .map(
+      (n) =>
+        `    i_${n}: issue(number: ${n}) { number state stateReason url }`
+    )
+    .join("\n");
+  return `query BatchIssueStates($owner: String!, $name: String!) {\n  repository(owner: $owner, name: $name) {\n${fields}\n  }\n}`;
+}
+
 export function classifyIssue(issue, ctx) {
   const nowMs = ctx.nowMs ?? Date.now();
   const staleHours = ctx.config?.staleHours ?? DEFAULT_STALE_HOURS;
@@ -248,6 +284,7 @@ export function classifyIssue(issue, ctx) {
     ageHours,
     commentsCount: issue.commentsCount ?? 0,
     linkedMergedPrs,
+    parent: issue.parent || null,
   };
 
   // P0: ci:main-red is ALWAYS urgent regardless of staleness threshold.
@@ -260,7 +297,18 @@ export function classifyIssue(issue, ctx) {
     };
   }
 
-  // Persistent status boards (e.g. [Visual Status]) are never stale work items.
+  // Persistent status boards (e.g. [Visual Status], [Visual Board], or visual-board label) are never stale work items.
+  const ignoreLabels =
+    ctx.config?.ignoreIssueLabels ?? DEFAULT_IGNORE_ISSUE_LABELS;
+  const ignoreLabelSet = new Set(ignoreLabels.map((l) => l.toLowerCase()));
+  if (lowerLabels.some((l) => ignoreLabelSet.has(l))) {
+    return {
+      ...base,
+      bucket: "ignored",
+      reason: "status_board",
+      suggestedAction: "ignore",
+    };
+  }
   for (const prefix of ignorePrefixes) {
     if (title.toLowerCase().startsWith(prefix.toLowerCase())) {
       return {
@@ -270,6 +318,16 @@ export function classifyIssue(issue, ctx) {
         suggestedAction: "ignore",
       };
     }
+  }
+
+  // Optional --top-level-only filter skips sub-issues that have a parent issue.
+  if (ctx.topLevelOnly && issue.parent && issue.parent.number) {
+    return {
+      ...base,
+      bucket: "ignored",
+      reason: "sub_issue_filtered",
+      suggestedAction: "ignore",
+    };
   }
 
   // Not stale yet.
@@ -402,6 +460,7 @@ export function classifyBranch(branch, ctx) {
     aheadBy: branch.aheadBy ?? null,
     behindBy: branch.behindBy ?? null,
     associatedPr: branch.associatedPr || null,
+    referencedIssue: branch.referencedIssue || null,
   };
 
   if (exclusion.excluded) {
@@ -440,6 +499,22 @@ export function classifyBranch(branch, ctx) {
     };
   }
 
+  // Stale branch with no PR whose referenced issue is already CLOSED (COMPLETED) -> squash remnant.
+  if (
+    !branch.associatedPr &&
+    branch.referencedIssue &&
+    branch.referencedIssue.state === "CLOSED" &&
+    (!branch.referencedIssue.stateReason ||
+      branch.referencedIssue.stateReason === "COMPLETED")
+  ) {
+    return {
+      ...base,
+      bucket: "P1_auto_clean",
+      reason: "branch_issue_completed_squash_remnant",
+      suggestedAction: "delete_remote_branch",
+    };
+  }
+
   return {
     ...base,
     bucket: "P2_stalled_wip",
@@ -456,7 +531,7 @@ export function scanRepoData(rawRepoData, options = {}) {
   const nowMs = options.nowMs ?? Date.now();
   const config = mergeHygieneConfig(options, rawRepoData.hygieneConfig || {});
   const defaultBranch = rawRepoData.defaultBranch || "main";
-  const ctx = { nowMs, config, defaultBranch };
+  const ctx = { nowMs, config, defaultBranch, topLevelOnly: Boolean(options.topLevelOnly) };
 
   const buckets = {
     P0_ci_red: [],
@@ -636,6 +711,7 @@ async function ghGraphql(query, variables, token) {
     headers: {
       Authorization: `Bearer ${token}`,
       "Content-Type": "application/json",
+      "GraphQL-Features": "sub_issues",
       "User-Agent":
         "Mozilla/5.0 (compatible; Google-Agent; +https://developers.google.com/crawling/docs/crawlers-fetchers/google-agent)",
     },
@@ -668,6 +744,7 @@ query RepoHygieneSnapshot($owner: String!, $name: String!) {
         title
         url
         updatedAt
+        parent { number state }
         comments { totalCount }
         labels(first: 20) { nodes { name } }
         assignees(first: 10) { nodes { login } }
@@ -766,6 +843,9 @@ export async function fetchRepoData(repo, token, cliOptions = {}) {
       assignees: (node.assignees?.nodes || []).map((a) => a.login),
       linkedMergedPrs,
       linkedOpenPrs,
+      parent: node.parent
+        ? { number: node.parent.number, state: node.parent.state }
+        : null,
     };
   });
 
@@ -818,6 +898,41 @@ export async function fetchRepoData(repo, token, cliOptions = {}) {
     })
   );
 
+  // Batch-query referenced issues for stale branches with no PR (squash-remnant check).
+  const branchIssueCandidates = [];
+  for (const b of branchesToCompare) {
+    if (!b.associatedPr && b.aheadBy !== 0) {
+      const issueNum = extractIssueNumberFromBranchName(b.name);
+      if (issueNum) {
+        branchIssueCandidates.push({ branch: b, issueNum });
+      }
+    }
+  }
+  if (branchIssueCandidates.length > 0) {
+    const batchQuery = buildBatchIssuesQuery(
+      branchIssueCandidates.map((c) => c.issueNum)
+    );
+    if (batchQuery) {
+      try {
+        const batchData = await ghGraphql(batchQuery, { owner, name }, token);
+        const repoNode = batchData?.repository || {};
+        for (const { branch, issueNum } of branchIssueCandidates) {
+          const info = repoNode[`i_${issueNum}`];
+          if (info && info.number) {
+            branch.referencedIssue = {
+              number: info.number,
+              state: info.state,
+              stateReason: info.stateReason || null,
+              url: info.url || "",
+            };
+          }
+        }
+      } catch {
+        // Non-fatal: leave referencedIssue unset if batch lookup fails.
+      }
+    }
+  }
+
   return {
     repo,
     defaultBranch,
@@ -833,6 +948,7 @@ export function parseCliArgs(argv) {
     repos: [],
     staleHours: undefined,
     excludeBranchPrefixes: [],
+    topLevelOnly: false,
     format: "markdown",
     help: false,
   };
@@ -859,6 +975,8 @@ export function parseCliArgs(argv) {
           .map((s) => s.trim())
           .filter(Boolean)
       );
+    } else if (arg === "--top-level-only") {
+      args.topLevelOnly = true;
     } else if (arg === "--json") {
       args.format = "json";
     } else if (arg === "--markdown") {
@@ -883,6 +1001,7 @@ async function main() {
         "  --repos <r1,r2,...>            Comma-separated list of repositories to scan in parallel",
         "  --stale-hours <hours>          Staleness threshold in hours (default: 12)",
         "  --exclude-prefixes <p1,p2,...> Additional branch prefixes to exclude",
+        "  --top-level-only               Ignore sub-issues that have a parent issue",
         "  --json                         Output structured JSON",
         "  --markdown                     Output concise Markdown (default)",
       ].join("\n")
