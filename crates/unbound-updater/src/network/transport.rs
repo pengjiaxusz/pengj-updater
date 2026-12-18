@@ -5224,7 +5224,10 @@ Connection: close
             sanitize_http_user_agent("茶壶渲染调试器/0.1.0"),
             "unbound-updater/0.1.0"
         );
-        assert_eq!(sanitize_http_user_agent("茶壶渲染调试器"), "unbound-updater");
+        assert_eq!(
+            sanitize_http_user_agent("茶壶渲染调试器"),
+            "unbound-updater"
+        );
         assert_eq!(
             sanitize_http_user_agent("Chahu 茶壶/0.1.13"),
             "Chahu/0.1.13"
@@ -5257,7 +5260,9 @@ Connection: close
                 .unwrap_or("")
                 .to_owned();
             let is_strict_ascii = ua_line.is_ascii()
-                && ua_line.to_ascii_lowercase().contains("unbound-updater/0.1.0");
+                && ua_line
+                    .to_ascii_lowercase()
+                    .contains("unbound-updater/0.1.0");
             let response = if is_strict_ascii {
                 "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
             } else {

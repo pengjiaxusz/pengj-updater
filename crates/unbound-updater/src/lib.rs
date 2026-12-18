@@ -78,8 +78,8 @@ pub use network::{
     format_detected_system_proxy, is_loopback_host, is_same_origin, parse_content_range,
     parse_retry_after_header, parse_wininet_proxy_settings, part_file_path, part_meta_path,
     rank_race_measurements, redact_proxy_url, resolve_shared_profile_path,
-    sanitize_http_user_agent, shared_mirror_race_cache, sort_rules_by_latency, strip_sensitive_auth_headers,
-    write_file_atomic_private,
+    sanitize_http_user_agent, shared_mirror_race_cache, sort_rules_by_latency,
+    strip_sensitive_auth_headers, write_file_atomic_private,
 };
 pub use progress::{
     DEFAULT_PROGRESS_MIN_DELTA, DEFAULT_PROGRESS_THROTTLE_INTERVAL, ProgressSink,
