@@ -13,7 +13,8 @@
 #   mode                     chinese | english，驱动代码语言守卫：反向语言的注释会被拦下。
 #   lang.max_ratio           单文件字符串违规的容忍比例，0 表示完全禁止。
 #   lang.max_ident_ratio     单文件标识符违规的容忍比例，0 表示完全禁止。
-#   commit.subject_lang      提交主题语言：zh | en。
+#   repo_lang                仓库主语言：zh | en（默认 zh），统一驱动提交主题语言校验与
+#                            CI 工作流语言门禁（`check-ci-lang`）；缺省时兼容回退旧 `commit.subject_lang`。
 #   commit.subject_min_han   中文主题至少要包含的汉字数。
 #   commit.max_header        标题行字符上限。
 #   commit.types             允许的约定式提交类型。
@@ -54,7 +55,7 @@
 mode = "english"
 lang.max_ratio = 0.01
 lang.max_ident_ratio = 0.0
-commit.subject_lang = "zh"
+repo_lang = "zh"
 commit.subject_min_han = 2
 commit.max_header = 100
 commit.types = ["feat", "fix", "docs", "style", "refactor", "perf", "test", "build", "ci", "chore", "revert"]
