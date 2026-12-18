@@ -203,7 +203,7 @@ impl MirrorRequestOptions {
 /// 出站 HTTP 字节下载结果。
 #[derive(Debug, Clone)]
 pub struct HttpDownloadResponse {
-    /// 最终响应体字节。
+    /// 最终响应体字节（`HTTP 304 Not Modified` 时为空）。
     pub bytes: Vec<u8>,
     /// 最终命中的 HTTP 状态码。
     pub status_code: u16,
@@ -211,6 +211,8 @@ pub struct HttpDownloadResponse {
     pub final_url: String,
     /// 最终命中的镜像规则名称（直连原站时为 `None`）。
     pub active_mirror_name: Option<String>,
+    /// 响应头中的 `ETag` 值（若有，供条件请求 `If-None-Match` 缓存使用）。
+    pub etag: Option<String>,
 }
 
 /// `<dest>.part.meta.json` 磁盘断点续传 sidecar 元信息。
@@ -1162,7 +1164,9 @@ impl MirrorHttpClient {
                     }
                     Err(CandidateAttemptError::Fatal { err, hop, endpoint }) => {
                         let err = *err;
-                        self.record_mirror_failure(candidate.rule_id.as_deref());
+                        if !err.is_not_found() {
+                            self.record_mirror_failure(candidate.rule_id.as_deref());
+                        }
                         failure_traces.push(format_candidate_failure_trace(
                             &candidate, hop, &endpoint, &err,
                         ));
@@ -1645,7 +1649,9 @@ impl MirrorHttpClient {
                     }
                     Err(CandidateAttemptError::Fatal { err, hop, endpoint }) => {
                         let err = *err;
-                        self.record_mirror_failure(candidate.rule_id.as_deref());
+                        if !err.is_not_found() {
+                            self.record_mirror_failure(candidate.rule_id.as_deref());
+                        }
                         failure_traces.push(format_candidate_failure_trace(
                             &candidate, hop, &endpoint, &err,
                         ));
@@ -2377,7 +2383,10 @@ impl MirrorHttpClient {
                 Err(GetCandidateError::Control(ctrl_err)) => return Err(*ctrl_err),
                 Err(GetCandidateError::Failed { err, hop, endpoint }) => {
                     let err = *err;
-                    self.record_mirror_failure(candidate.rule_id.as_deref());
+                    // HTTP 404 属于远端资源尚未就绪，绝不惩罚健康镜像节点
+                    if !err.is_not_found() {
+                        self.record_mirror_failure(candidate.rule_id.as_deref());
+                    }
                     failure_traces.push(format_candidate_failure_trace(
                         &candidate, hop, &endpoint, &err,
                     ));
@@ -2450,6 +2459,23 @@ impl MirrorHttpClient {
 
             let status = resp.status();
             let status_u16 = status.as_u16();
+            let response_etag = resp
+                .headers()
+                .get(ETAG)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string);
+
+            // HTTP 304 Not Modified 属于 3xx，必须在通用重定向分支前拦截并返回
+            if status_u16 == 304 {
+                return Ok(HttpDownloadResponse {
+                    bytes: Vec::new(),
+                    status_code: 304,
+                    final_url: current_url.to_string(),
+                    active_mirror_name: candidate.mirror_name.clone(),
+                    etag: response_etag,
+                });
+            }
+
             if status.is_redirection() {
                 let resolved = match resolve_redirect_url(
                     &current_url,
@@ -2475,12 +2501,12 @@ impl MirrorHttpClient {
 
             if !status.is_success() {
                 return Err(GetCandidateError::Failed {
-                    err: Box::new(UpdaterError::network(
+                    err: Box::new(UpdaterError::http_status(
                         format!(
                             "http status {status_u16} from `{}`",
                             sanitize_url_for_diag(&current_url)
                         ),
-                        Some(status_u16),
+                        status_u16,
                     )),
                     hop,
                     endpoint: sanitize_url_for_diag(&current_url),
@@ -2505,6 +2531,7 @@ impl MirrorHttpClient {
                             status_code: status_u16,
                             final_url: current_url.to_string(),
                             active_mirror_name: candidate.mirror_name.clone(),
+                            etag: response_etag,
                         });
                     }
                     Ok(n) => {

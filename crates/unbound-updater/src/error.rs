@@ -24,7 +24,7 @@ pub enum UpdaterError {
         message: String,
         /// 可选 HTTP 状态码。
         status_code: Option<u16>,
-        /// 是否属于网络层故障（供 UI 引导用户跳转网络设置页）。
+        /// 是否属于网络层故障（供 UI 引导用户跳转网络设置页；HTTP 404 固定为 `false`）。
         is_network_related: bool,
     },
     /// 重定向链超出最大跳数或触发环路防护。
@@ -53,6 +53,8 @@ pub enum UpdaterError {
 
 impl UpdaterError {
     /// 判断错误是否属于网络传输类故障（用于 UI 展示网络设置快捷入口）。
+    ///
+    /// `HTTP 404` 代表远端资产尚未上传或不存在，不视为网络故障（返回 `false`）。
     #[must_use]
     pub const fn is_network_related(&self) -> bool {
         matches!(
@@ -65,13 +67,44 @@ impl UpdaterError {
         )
     }
 
-    /// 构造网络类错误。
+    /// 判断错误是否为 `HTTP 404 Not Found`（目标资产尚未就绪或不存在）。
+    #[must_use]
+    pub const fn is_not_found(&self) -> bool {
+        matches!(
+            self,
+            Self::Network {
+                status_code: Some(404),
+                ..
+            }
+        )
+    }
+
+    /// 返回底层 HTTP 状态码（若有）。
+    #[must_use]
+    pub const fn http_status_code(&self) -> Option<u16> {
+        match self {
+            Self::Network { status_code, .. } => *status_code,
+            _ => None,
+        }
+    }
+
+    /// 构造网络类错误（当状态码为 `Some(404)` 时自动将 `is_network_related` 置为 `false`）。
     #[must_use]
     pub fn network(message: impl Into<String>, status_code: Option<u16>) -> Self {
         Self::Network {
             message: message.into(),
             status_code,
-            is_network_related: true,
+            is_network_related: status_code != Some(404),
+        }
+    }
+
+    /// 按明确 HTTP 状态码构造响应错误（`404` 解耦为非网络故障）。
+    #[must_use]
+    pub fn http_status(message: impl Into<String>, status_code: u16) -> Self {
+        Self::Network {
+            message: message.into(),
+            status_code: Some(status_code),
+            is_network_related: status_code != 404,
         }
     }
 }
@@ -81,6 +114,11 @@ impl fmt::Display for UpdaterError {
         match self {
             Self::InvalidConfig(msg) => write!(f, "invalid network or updater config: {msg}"),
             Self::InvalidUrl(msg) => write!(f, "invalid URL: {msg}"),
+            Self::Network {
+                message,
+                status_code: Some(404),
+                is_network_related: false,
+            } => write!(f, "resource not found (HTTP 404): {message}"),
             Self::Network {
                 message,
                 status_code: Some(code),

@@ -10,10 +10,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use unbound_updater_core::{
     CHECKSUM_MANIFEST_NAME, ChecksumVerifier, ExternalUpdaterSpec, InstallLayout,
-    MemoryArchiveExtractor, MemoryReleaseSource, PlatformTarget, ReleaseChannel, ReleaseMetadata,
-    SemVer, UpdateConfig, UpdateError, UpdaterEngine, VersionPolicy, cleanup_old_backups,
-    extract_tag_from_redirect_url, is_safe_relative_path, normalize_tag, parse_sha256sums,
-    sha256_hex,
+    MemoryArchiveExtractor, MemoryReleaseSource, PlatformTarget, ReleaseAsset, ReleaseChannel,
+    ReleaseMetadata, SemVer, UpdateConfig, UpdateError, UpdaterEngine, VersionPolicy,
+    cleanup_old_backups, extract_tag_from_redirect_url, is_safe_relative_path, normalize_tag,
+    parse_sha256sums, sha256_hex,
 };
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -608,4 +608,90 @@ fn check_dry_run_and_up_to_date_short_circuit() {
             .asset_name("pengj-updater")
             .starts_with("pengj-updater-")
     );
+}
+
+#[test]
+fn asset_verified_dual_channel_skips_draft_and_unready_platform_releases() {
+    assert_eq!(ReleaseChannel::Preview, ReleaseChannel::Prerelease);
+
+    let draft_release = ReleaseMetadata::github("unbound-ui/demo", "v2.0.0", false)
+        .expect("draft")
+        .with_draft(true)
+        .with_asset(ReleaseAsset::new(
+            "update-manifest-linux-x64.json",
+            "https://github.com/unbound-ui/demo/releases/download/v2.0.0/update-manifest-linux-x64.json",
+            128,
+        ));
+    let preview_win_only = ReleaseMetadata::github("unbound-ui/demo", "v1.3.0-rc.1", true)
+        .expect("preview")
+        .with_asset(ReleaseAsset::new(
+            "update-manifest-windows-x64.json",
+            "https://github.com/unbound-ui/demo/releases/download/v1.3.0-rc.1/update-manifest-windows-x64.json",
+            256,
+        ));
+    let stable_both = ReleaseMetadata::github("unbound-ui/demo", "v1.2.0", false)
+        .expect("stable")
+        .with_asset(ReleaseAsset::new(
+            "update-manifest-windows-x64.json",
+            "https://github.com/unbound-ui/demo/releases/download/v1.2.0/update-manifest-windows-x64.json",
+            200,
+        ))
+        .with_asset(ReleaseAsset::new(
+            "update-manifest-linux-x64.json",
+            "https://github.com/unbound-ui/demo/releases/download/v1.2.0/update-manifest-linux-x64.json",
+            200,
+        ));
+
+    let source = MemoryReleaseSource::new()
+        .with_release(draft_release)
+        .with_release(preview_win_only)
+        .with_release(stable_both);
+    let engine = UpdaterEngine::new(source, MemoryArchiveExtractor::new());
+
+    // Windows 在 Preview 通道可正常发现 v1.3.0-rc.1
+    let win_report = engine
+        .check_with_required_assets(
+            "unbound-ui/demo",
+            "1.2.0",
+            &VersionPolicy::preview(),
+            &["update-manifest-windows-x64.json"],
+        )
+        .expect("windows check");
+    assert!(win_report.update_available);
+    assert_eq!(win_report.latest_tag, "v1.3.0-rc.1");
+    assert!(win_report.prerelease);
+
+    // Linux 在 Preview 通道因 v1.3.0-rc.1 缺资产，跳过后最高就绪版本为 v1.2.0，静默返回无更新且绝不报错
+    let linux_ready = engine
+        .find_ready_release(
+            "unbound-ui/demo",
+            "1.2.0",
+            &VersionPolicy::preview(),
+            &["update-manifest-linux-x64.json"],
+        )
+        .expect("linux find_ready_release");
+    assert!(linux_ready.is_none());
+
+    let linux_report = engine
+        .check_with_required_assets(
+            "unbound-ui/demo",
+            "1.2.0",
+            &VersionPolicy::preview(),
+            &["update-manifest-linux-x64.json"],
+        )
+        .expect("linux check");
+    assert!(!linux_report.update_available);
+
+    // Stable 通道忽略 Preview（v1.3.0-rc.1）与草稿（v2.0.0），对 1.1.0 仅选中 v1.2.0
+    let stable_report = engine
+        .check_with_required_assets(
+            "unbound-ui/demo",
+            "1.1.0",
+            &VersionPolicy::stable(),
+            &["update-manifest-windows-x64.json"],
+        )
+        .expect("stable check");
+    assert!(stable_report.update_available);
+    assert_eq!(stable_report.latest_tag, "v1.2.0");
+    assert!(!stable_report.prerelease);
 }
