@@ -1,4 +1,4 @@
-name: Release
+name: 手动发版流水线
 
 # 纯手动触发发版流水线：仅支持 workflow_dispatch，按 tag_name 复核门禁后直接创建 Git Tag 与 GitHub Release（不建 Release PR）。
 on:
