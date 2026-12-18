@@ -14,7 +14,7 @@ use crate::layout::{
     ExternalUpdaterHandoff, InstallLayout, SwapEntry, SwapKind, apply_swaps_transactionally,
     cleanup_old_backups, cleanup_rollback_backups, locate_extracted_dir, locate_extracted_file,
 };
-use crate::source::{GitHubReleaseSource, ReleaseSource};
+use crate::source::{GitHubReleaseSource, ReleaseMetadata, ReleaseSource};
 use crate::version::{SemVer, VersionPolicy};
 
 static STAGING_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -144,6 +144,67 @@ impl<S: ReleaseSource, E: ArchiveExtractor> UpdaterEngine<S, E> {
     ) -> UpdateResult<UpdateCheckReport> {
         let current = SemVer::parse(current_version)?;
         let latest = self.source.fetch_latest_release(repo, policy)?;
+        let update_available = policy.should_update(&current, &latest.version);
+        Ok(UpdateCheckReport {
+            current: current.to_version_string(),
+            latest: latest.version.to_version_string(),
+            latest_tag: latest.tag,
+            prerelease: latest.prerelease,
+            update_available,
+            release_url: latest.release_url,
+        })
+    }
+
+    /// 按通道策略与必需资产清单查找高于当前版本（或满足策略）且资产已就绪的最高发布版本。
+    ///
+    /// 若最新发布的当前平台资产尚未上传，会自动跳过并继续检查更早版本；
+    /// 若无任何资产就绪且满足升级条件的版本，静默返回 `Ok(None)`（绝不报错）。
+    pub fn find_ready_release(
+        &self,
+        repo: &str,
+        current_version: &str,
+        policy: &VersionPolicy,
+        required_assets: &[&str],
+    ) -> UpdateResult<Option<ReleaseMetadata>> {
+        let current = SemVer::parse(current_version)?;
+        let Some(latest) = self
+            .source
+            .fetch_latest_ready_release(repo, policy, required_assets)?
+        else {
+            return Ok(None);
+        };
+        if policy.should_update(&current, &latest.version) {
+            Ok(Some(latest))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// 检查远端是否存在符合 [`VersionPolicy`] 且全部 `required_assets` 均真实存在的可更新版本。
+    ///
+    /// 当最新版本仍在编译、目标平台资产尚未上传且不存在其他更高已就绪版本时，
+    /// 静默返回 `update_available: false`（绝不报错）。
+    pub fn check_with_required_assets(
+        &self,
+        repo: &str,
+        current_version: &str,
+        policy: &VersionPolicy,
+        required_assets: &[&str],
+    ) -> UpdateResult<UpdateCheckReport> {
+        let current = SemVer::parse(current_version)?;
+        let Some(latest) = self
+            .source
+            .fetch_latest_ready_release(repo, policy, required_assets)?
+        else {
+            return Ok(UpdateCheckReport {
+                current: current.to_version_string(),
+                latest: current.to_version_string(),
+                latest_tag: current.to_tag(),
+                prerelease: current.is_prerelease(),
+                update_available: false,
+                release_url: String::new(),
+            });
+        };
         let update_available = policy.should_update(&current, &latest.version);
         Ok(UpdateCheckReport {
             current: current.to_version_string(),

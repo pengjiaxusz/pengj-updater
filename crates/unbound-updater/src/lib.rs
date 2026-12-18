@@ -13,6 +13,7 @@
 //! 4. [`handoff`]：延迟重启交接协议（[`PendingUpdateHandoff`]）、三类安装目录权限边界判定
 //!    （[`InstallCapability`]）与退出临界区外部更新器拉起器（Windows 受保护目录走 UAC 提权）。
 
+pub mod discovery;
 pub mod engine;
 pub mod error;
 pub mod handoff;
@@ -21,6 +22,12 @@ pub mod network;
 pub mod progress;
 pub mod signature;
 
+pub use discovery::{
+    DiscoveredRelease, GITHUB_RELEASES_API_PER_PAGE, ReleaseDiscoveryCache,
+    discover_github_release, discover_github_release_from_api_url,
+    github_release_download_base_url, github_releases_api_url, platform_manifest_asset_name,
+    select_ready_release_for_platform, shared_release_discovery_cache,
+};
 pub use engine::{
     ActiveJobHandle, ArtifactFetcher, CoordinatorPhase, DEFAULT_MAX_CONCURRENT_FILES,
     FullPackageFallback, IncrementalUpdateRequest, JobTerminalState, MAX_CONCURRENT_FILES,
@@ -84,8 +91,9 @@ pub use signature::{
 
 // 重导出 unbound-updater-core 核心清单、版本与通用外部更新器配置类型，便于宿主复用
 pub use unbound_updater_core::{
-    ExternalUpdaterOptions, ManifestSignatureVerifier, ReleaseChannel, SemVer, UpdateManifest,
-    VersionPolicy, cleanup_rollback_backups, cleanup_stale_backup_dirs,
+    ExternalUpdaterOptions, ManifestSignatureVerifier, ReleaseAsset, ReleaseChannel,
+    ReleaseMetadata, SemVer, UpdateManifest, VersionPolicy, cleanup_rollback_backups,
+    cleanup_stale_backup_dirs, parse_github_releases_json,
 };
 
 pub use unbound_updater_core as core;

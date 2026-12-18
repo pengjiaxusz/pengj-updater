@@ -1,7 +1,8 @@
 //! 语义化版本解析、比较与发布通道策略。
 //!
 //! 支持可选前导 `v`、`+build` 构建元数据忽略以及遵循 SemVer 2.0 规范的预发布标识符比较，
-//! 并通过 [`VersionPolicy`] 控制稳定版/预发布通道过滤、降级与强制重装行为。
+//! 并通过 [`VersionPolicy`] 控制稳定版（`Stable`）/预览版（`Preview`）通道过滤、
+//! 资产真实存在校验、降级与强制重装行为。
 
 use std::cmp::Ordering;
 use std::fmt;
@@ -151,14 +152,23 @@ pub fn normalize_tag(raw: &str) -> UpdateResult<(String, SemVer)> {
     Ok((ver.to_tag(), ver))
 }
 
-/// 更新发布通道。
+/// 更新发布通道（Stable / Preview 双通道模型）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ReleaseChannel {
-    /// 仅接受正式稳定版本（过滤所有预发布版本）。
+    /// 稳定版通道：仅接受非草稿的正式版本（`!draft && !prerelease && !version.is_prerelease()`）。
     #[default]
     Stable,
-    /// 同时接受正式版本与预发布版本（按版本号取最高者）。
-    Prerelease,
+    /// 预览版通道：接受非草稿的预发布版本与正式版本（按 SemVer 取最高者）。
+    Preview,
+}
+
+impl ReleaseChannel {
+    /// 向后兼容别名：等同于 [`ReleaseChannel::Preview`]。
+    #[expect(
+        non_upper_case_globals,
+        reason = "preserve legacy ReleaseChannel::Prerelease alias for downstream callers"
+    )]
+    pub const Prerelease: Self = Self::Preview;
 }
 
 /// 版本选择与升级判定策略。
@@ -189,14 +199,20 @@ impl VersionPolicy {
         }
     }
 
-    /// 构造预发布通道策略（允许升级到更高的正式版或预发布版）。
+    /// 构造预览版通道策略（允许升级到更高的正式版或预发布版）。
     #[must_use]
-    pub const fn prerelease() -> Self {
+    pub const fn preview() -> Self {
         Self {
-            channel: ReleaseChannel::Prerelease,
+            channel: ReleaseChannel::Preview,
             allow_downgrade: false,
             allow_reinstall: false,
         }
+    }
+
+    /// 构造预发布通道策略（[`VersionPolicy::preview`] 的向后兼容别名）。
+    #[must_use]
+    pub const fn prerelease() -> Self {
+        Self::preview()
     }
 
     /// 配置是否允许降级安装。
@@ -226,16 +242,19 @@ impl VersionPolicy {
     pub fn accepts_version(&self, candidate: &SemVer) -> bool {
         match self.channel {
             ReleaseChannel::Stable => !candidate.is_prerelease(),
-            ReleaseChannel::Prerelease => true,
+            ReleaseChannel::Preview => true,
         }
     }
 
-    /// 判断发布元数据是否符合当前通道过滤条件。
+    /// 判断发布元数据是否符合当前通道过滤条件（始终拒绝草稿发布）。
     #[must_use]
     pub fn accepts_release(&self, release: &ReleaseMetadata) -> bool {
+        if release.draft {
+            return false;
+        }
         match self.channel {
             ReleaseChannel::Stable => !release.prerelease && !release.version.is_prerelease(),
-            ReleaseChannel::Prerelease => true,
+            ReleaseChannel::Preview => true,
         }
     }
 
@@ -258,6 +277,24 @@ impl VersionPolicy {
         candidates
             .iter()
             .filter(|release| self.accepts_release(release))
+            .max_by(|a, b| a.version.cmp(&b.version))
+    }
+
+    /// 从候选发布列表中按通道过滤并校验全部 `required_assets` 均真实存在后，选出版本号最高的发布记录。
+    ///
+    /// 若最高版本缺少当前平台所需资产（例如仍在 CI 编译中），会自动跳过该版本继续检查更早版本；
+    /// 若所有候选均不满足条件，返回 `None`。
+    #[must_use]
+    pub fn select_latest_with_assets<'a>(
+        &self,
+        candidates: &'a [ReleaseMetadata],
+        required_assets: &[&str],
+    ) -> Option<&'a ReleaseMetadata> {
+        candidates
+            .iter()
+            .filter(|release| {
+                self.accepts_release(release) && release.has_all_assets(required_assets)
+            })
             .max_by(|a, b| a.version.cmp(&b.version))
     }
 }

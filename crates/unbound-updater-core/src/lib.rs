@@ -73,7 +73,7 @@ pub use manifest::{
     pack_manifest, plan_update, verify_manifest_assets,
 };
 pub use source::{
-    GitHubReleaseSource, MemoryReleaseSource, ReleaseMetadata, ReleaseSource,
-    extract_tag_from_redirect_url,
+    GitHubReleaseSource, MemoryReleaseSource, ReleaseAsset, ReleaseMetadata, ReleaseSource,
+    extract_tag_from_redirect_url, parse_github_releases_json,
 };
 pub use version::{ReleaseChannel, SemVer, VersionPolicy, normalize_tag};

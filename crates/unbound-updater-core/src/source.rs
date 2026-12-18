@@ -1,14 +1,42 @@
 //! 远端发布源抽象（[`ReleaseSource`]）、零重依赖 GitHub Releases 实现与离线测试桩。
 //!
 //! 默认 [`GitHubReleaseSource`] 基于系统自带 `curl`（Windows 为 `curl.exe`）完成发布发现与下载，
-//! 不引入任何异步运行时或重型 TLS 依赖；稳定版优先解析 `/releases/latest` 重定向以规避
-//! GitHub 未认证 API 速率限制，预发布通道或回退路径通过轻量纯标准库 JSON 扫描器解析响应。
+//! 不引入任何异步运行时或重型 TLS 依赖；当需要校验平台资产真实存在时，
+//! 无论 Stable 还是 Preview 通道均统一查询 `/repos/{repo}/releases?per_page=20`
+//! 并通过零依赖深度感知 JSON 扫描器解析顶层字段与 `assets` 列表。
 
 use std::collections::BTreeMap;
 use std::process::Command;
 
 use crate::error::{UpdateError, UpdateResult};
 use crate::version::{ReleaseChannel, SemVer, VersionPolicy, normalize_tag};
+
+/// GitHub Release 下的单个发布资产条目。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReleaseAsset {
+    /// 资产文件名（如 `update-manifest-linux-x64.json`、`app-windows-x64.zip`）。
+    pub name: String,
+    /// 资产公开下载直链（`browser_download_url`）。
+    pub browser_download_url: String,
+    /// 资产字节大小。
+    pub size: u64,
+}
+
+impl ReleaseAsset {
+    /// 构造发布资产元数据。
+    #[must_use]
+    pub fn new(
+        name: impl Into<String>,
+        browser_download_url: impl Into<String>,
+        size: u64,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            browser_download_url: browser_download_url.into(),
+            size,
+        }
+    }
+}
 
 /// 远端单个发布版本的元数据摘要。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -17,12 +45,16 @@ pub struct ReleaseMetadata {
     pub tag: String,
     /// 解析后的语义化版本号。
     pub version: SemVer,
+    /// 是否标记为草稿发布（通道过滤时始终跳过草稿）。
+    pub draft: bool,
     /// 是否标记为预发布版本。
     pub prerelease: bool,
     /// 发布详情页 URL（用于终端提示或日志展示）。
     pub release_url: String,
     /// 该发布版本下资产下载基址（不含末尾斜杠，如 `https://github.com/org/repo/releases/download/v0.3.0`）。
     pub download_base_url: String,
+    /// 该发布版本下已实际上传的资产列表。
+    pub assets: Vec<ReleaseAsset>,
 }
 
 impl ReleaseMetadata {
@@ -35,13 +67,61 @@ impl ReleaseMetadata {
             download_base_url: format!("https://github.com/{repo}/releases/download/{tag}"),
             tag,
             version,
+            draft: false,
             prerelease: is_pre,
+            assets: Vec::new(),
         })
+    }
+
+    /// 标记该发布是否为草稿。
+    #[must_use]
+    pub const fn with_draft(mut self, draft: bool) -> Self {
+        self.draft = draft;
+        self
+    }
+
+    /// 批量替换该发布的资产列表。
+    #[must_use]
+    pub fn with_assets(mut self, assets: Vec<ReleaseAsset>) -> Self {
+        self.assets = assets;
+        self
+    }
+
+    /// 追加单个发布资产。
+    #[must_use]
+    pub fn with_asset(mut self, asset: ReleaseAsset) -> Self {
+        self.assets.push(asset);
+        self
+    }
+
+    /// 判断 `assets` 中是否真实包含指定名称的资产。
+    #[must_use]
+    pub fn has_asset(&self, asset_name: &str) -> bool {
+        self.assets.iter().any(|asset| asset.name == asset_name)
+    }
+
+    /// 判断 `assets` 中是否真实包含全部必需资产（空切片恒返回 `true`）。
+    #[must_use]
+    pub fn has_all_assets(&self, required_assets: &[&str]) -> bool {
+        required_assets
+            .iter()
+            .all(|required| self.has_asset(required))
+    }
+
+    /// 按文件名查找已上传资产的元数据。
+    #[must_use]
+    pub fn find_asset(&self, asset_name: &str) -> Option<&ReleaseAsset> {
+        self.assets.iter().find(|asset| asset.name == asset_name)
     }
 
     /// 拼装指定资产文件的完整下载 URL。
     #[must_use]
     pub fn asset_url(&self, asset_name: &str) -> String {
+        if let Some(asset) = self.find_asset(asset_name)
+            && !asset.browser_download_url.is_empty()
+        {
+            return asset.browser_download_url.clone();
+        }
         format!(
             "{}/{}",
             self.download_base_url.trim_end_matches('/'),
@@ -71,6 +151,23 @@ pub trait ReleaseSource {
                 policy.channel
             ))
         })
+    }
+
+    /// 按 [`VersionPolicy`] 与必需资产清单查找最新且资产就绪的发布版本。
+    ///
+    /// 无论 Stable 还是 Preview 通道，均通过 `list_releases` 校验 `draft == false`、
+    /// 通道策略与全部 `required_assets` 均真实存在；若最新发布的当前平台资产尚未上传，
+    /// 会自动跳过并继续检查更早版本；若无任何符合条件的版本，返回 `Ok(None)`（绝不报错）。
+    fn fetch_latest_ready_release(
+        &self,
+        repo: &str,
+        policy: &VersionPolicy,
+        required_assets: &[&str],
+    ) -> UpdateResult<Option<ReleaseMetadata>> {
+        let releases = self.list_releases(repo)?;
+        Ok(policy
+            .select_latest_with_assets(&releases, required_assets)
+            .cloned())
     }
 
     /// 按显式标签定位单个发布版本（默认优先从发布列表查找，未命中则按 GitHub 标准规则构造）。
@@ -135,7 +232,7 @@ impl GitHubReleaseSource {
         self
     }
 
-    /// 通过 HTTP 重定向探测最新稳定版标签，完全绕开未认证 GitHub REST API 速率限制。
+    /// 通过 HTTP 重定向探测最新稳定版标签，供不校验资产列表的旧版调用路径使用。
     fn fetch_latest_stable_via_redirect(&self, repo: &str) -> Option<ReleaseMetadata> {
         let latest_url = format!("https://github.com/{repo}/releases/latest");
         let curl_bin = if cfg!(windows) { "curl.exe" } else { "curl" };
@@ -174,13 +271,7 @@ impl ReleaseSource for GitHubReleaseSource {
         let api_url = format!("https://api.github.com/repos/{repo}/releases?per_page=20");
         let bytes = self.download_bytes(&api_url)?;
         let text = String::from_utf8_lossy(&bytes);
-        let parsed = parse_github_releases_json(repo, &text);
-        if parsed.is_empty() {
-            return Err(UpdateError::ReleaseNotFound(format!(
-                "no parseable releases found for `{repo}`"
-            )));
-        }
-        Ok(parsed)
+        Ok(parse_github_releases_json(repo, &text))
     }
 
     fn fetch_latest_release(
@@ -235,24 +326,93 @@ impl ReleaseSource for GitHubReleaseSource {
     }
 }
 
-/// 零依赖轻量解析 GitHub `/repos/{repo}/releases` JSON 数组中的非草稿发布条目。
+/// 零依赖轻量解析 GitHub `/repos/{repo}/releases` JSON 数组中的非草稿发布条目与资产列表。
 ///
-/// 仅提取顶层发布对象中的 `tag_name`、`prerelease` 与 `draft` 字段，不依赖 `serde_json`。
-pub(crate) fn parse_github_releases_json(repo: &str, json: &str) -> Vec<ReleaseMetadata> {
+/// 仅提取每个顶层发布对象的直接字段 `tag_name`、`prerelease`、`draft` 与 `assets`
+/// （含每条资产的 `name`、`browser_download_url`、`size`），不依赖 `serde_json`，
+/// 且严格按 JSON 嵌套深度扫描，避免被 `body` Markdown 或嵌套 `author`/`uploader` 对象误匹配。
+#[must_use]
+pub fn parse_github_releases_json(repo: &str, json: &str) -> Vec<ReleaseMetadata> {
     let mut results = Vec::new();
     for obj in split_top_level_json_objects(json) {
-        if extract_json_bool(obj, "draft") == Some(true) {
+        let mut tag_raw: Option<String> = None;
+        let mut draft = false;
+        let mut prerelease = false;
+        let mut assets = Vec::new();
+
+        for (key, value_slice) in iter_top_level_object_fields(obj) {
+            match key.as_str() {
+                "draft" => {
+                    if let Some(flag) = parse_json_bool_value(value_slice) {
+                        draft = flag;
+                    }
+                }
+                "prerelease" => {
+                    if let Some(flag) = parse_json_bool_value(value_slice) {
+                        prerelease = flag;
+                    }
+                }
+                "tag_name" => {
+                    tag_raw = parse_json_string_value(value_slice);
+                }
+                "assets" => {
+                    assets = parse_github_release_assets_array(value_slice);
+                }
+                _ => {}
+            }
+        }
+
+        if draft {
             continue;
         }
-        let Some(tag_raw) = extract_json_string(obj, "tag_name") else {
+        let Some(tag_raw) = tag_raw else {
             continue;
         };
-        let prerelease = extract_json_bool(obj, "prerelease").unwrap_or(false);
         if let Ok(meta) = ReleaseMetadata::github(repo, &tag_raw, prerelease) {
-            results.push(meta);
+            results.push(meta.with_assets(assets));
         }
     }
     results
+}
+
+/// 解析 GitHub Release 中的 `assets` JSON 数组，提取每条资产的 `name`、`browser_download_url` 与 `size`。
+fn parse_github_release_assets_array(array_slice: &str) -> Vec<ReleaseAsset> {
+    let trimmed = array_slice.trim();
+    if !trimmed.starts_with('[') {
+        return Vec::new();
+    }
+    let mut assets = Vec::new();
+    for obj in split_top_level_json_objects(trimmed) {
+        let mut name: Option<String> = None;
+        let mut browser_download_url: Option<String> = None;
+        let mut size: u64 = 0;
+
+        for (key, value_slice) in iter_top_level_object_fields(obj) {
+            match key.as_str() {
+                "name" => name = parse_json_string_value(value_slice),
+                "browser_download_url" => {
+                    browser_download_url = parse_json_string_value(value_slice);
+                }
+                "size" => {
+                    if let Some(parsed) = parse_json_u64_value(value_slice) {
+                        size = parsed;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if let Some(name) = name
+            && !name.is_empty()
+        {
+            assets.push(ReleaseAsset {
+                name,
+                browser_download_url: browser_download_url.unwrap_or_default(),
+                size,
+            });
+        }
+    }
+    assets
 }
 
 /// 将 JSON 数组（或单个 JSON 对象）拆分为顶层 `{ ... }` 切片集合。
@@ -296,56 +456,178 @@ fn split_top_level_json_objects(json: &str) -> Vec<&str> {
     objects
 }
 
-/// 从 JSON 对象文本中提取指定键的字符串值（支持常见转义）。
-fn extract_json_string(obj: &str, key: &str) -> Option<String> {
-    let needle = format!("\"{key}\"");
-    let mut search_from = 0usize;
-    while let Some(rel) = obj[search_from..].find(&needle) {
-        let pos = search_from + rel + needle.len();
-        let rest = obj[pos..].trim_start();
-        if let Some(after_colon) = rest.strip_prefix(':') {
-            let value_part = after_colon.trim_start();
-            if let Some(quoted) = value_part.strip_prefix('"') {
-                let mut out = String::new();
-                let mut escaped = false;
-                for ch in quoted.chars() {
-                    if escaped {
-                        out.push(ch);
-                        escaped = false;
-                    } else if ch == '\\' {
-                        escaped = true;
-                    } else if ch == '"' {
-                        return Some(out);
-                    } else {
-                        out.push(ch);
+/// 遍历单个 JSON 对象 `{ ... }` 的全部直接顶层 `(key, raw_value_slice)` 键值对。
+fn iter_top_level_object_fields(obj: &str) -> Vec<(String, &str)> {
+    let bytes = obj.as_bytes();
+    let mut pos = skip_json_ws(bytes, 0);
+    if bytes.get(pos) != Some(&b'{') {
+        return Vec::new();
+    }
+    pos += 1;
+
+    let mut fields = Vec::new();
+    loop {
+        pos = skip_json_ws(bytes, pos);
+        match bytes.get(pos) {
+            Some(b'}') | None => break,
+            Some(b',') => {
+                pos += 1;
+                continue;
+            }
+            Some(b'"') => {}
+            Some(_) => break,
+        }
+
+        let Some((key, next_pos)) = scan_json_string(obj, pos) else {
+            break;
+        };
+        pos = skip_json_ws(bytes, next_pos);
+        if bytes.get(pos) != Some(&b':') {
+            break;
+        }
+        pos = skip_json_ws(bytes, pos + 1);
+        let value_start = pos;
+        let Some(value_end) = scan_json_value_end(bytes, value_start) else {
+            break;
+        };
+        fields.push((key, &obj[value_start..value_end]));
+        pos = value_end;
+    }
+    fields
+}
+
+fn skip_json_ws(bytes: &[u8], mut pos: usize) -> usize {
+    while let Some(&b) = bytes.get(pos) {
+        if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+            pos += 1;
+        } else {
+            break;
+        }
+    }
+    pos
+}
+
+/// 从 `start`（必须指向 `"`）解析 JSON 字符串并返回 `(解码后字符串, 结束引号后的字节偏移)`。
+fn scan_json_string(input: &str, start: usize) -> Option<(String, usize)> {
+    let bytes = input.as_bytes();
+    if bytes.get(start) != Some(&b'"') {
+        return None;
+    }
+    let mut out = String::new();
+    let mut chars = input[start + 1..].char_indices();
+    while let Some((rel_idx, ch)) = chars.next() {
+        match ch {
+            '"' => return Some((out, start + 1 + rel_idx + 1)),
+            '\\' => {
+                let (_, esc) = chars.next()?;
+                match esc {
+                    '"' => out.push('"'),
+                    '\\' => out.push('\\'),
+                    '/' => out.push('/'),
+                    'b' => out.push('\u{0008}'),
+                    'f' => out.push('\u{000C}'),
+                    'n' => out.push('\n'),
+                    'r' => out.push('\r'),
+                    't' => out.push('\t'),
+                    'u' => {
+                        let mut hex = String::with_capacity(4);
+                        for _ in 0..4 {
+                            let (_, h) = chars.next()?;
+                            hex.push(h);
+                        }
+                        if let Ok(code) = u32::from_str_radix(&hex, 16)
+                            && let Some(decoded) = char::from_u32(code)
+                        {
+                            out.push(decoded);
+                        }
                     }
+                    other => out.push(other),
                 }
             }
+            other => out.push(other),
         }
-        search_from = pos;
     }
     None
 }
 
-/// 从 JSON 对象文本中提取指定键的布尔值。
-fn extract_json_bool(obj: &str, key: &str) -> Option<bool> {
-    let needle = format!("\"{key}\"");
-    let mut search_from = 0usize;
-    while let Some(rel) = obj[search_from..].find(&needle) {
-        let pos = search_from + rel + needle.len();
-        let rest = obj[pos..].trim_start();
-        if let Some(after_colon) = rest.strip_prefix(':') {
-            let value_part = after_colon.trim_start();
-            if value_part.starts_with("true") {
-                return Some(true);
+/// 扫描自 `start` 起单个完整 JSON 值（对象、数组、字符串、数字或字面量）的结束字节偏移。
+fn scan_json_value_end(bytes: &[u8], start: usize) -> Option<usize> {
+    let &first = bytes.get(start)?;
+    match first {
+        b'"' => {
+            let mut pos = start + 1;
+            let mut escaped = false;
+            while let Some(&b) = bytes.get(pos) {
+                pos += 1;
+                if escaped {
+                    escaped = false;
+                } else if b == b'\\' {
+                    escaped = true;
+                } else if b == b'"' {
+                    return Some(pos);
+                }
             }
-            if value_part.starts_with("false") {
-                return Some(false);
-            }
+            None
         }
-        search_from = pos;
+        b'{' | b'[' => {
+            let mut depth = 0usize;
+            let mut in_string = false;
+            let mut escaped = false;
+            let mut pos = start;
+            while let Some(&b) = bytes.get(pos) {
+                pos += 1;
+                if in_string {
+                    if escaped {
+                        escaped = false;
+                    } else if b == b'\\' {
+                        escaped = true;
+                    } else if b == b'"' {
+                        in_string = false;
+                    }
+                    continue;
+                }
+                match b {
+                    b'"' => in_string = true,
+                    b'{' | b'[' => depth += 1,
+                    b'}' | b']' => {
+                        depth = depth.saturating_sub(1);
+                        if depth == 0 {
+                            return Some(pos);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            None
+        }
+        _ => {
+            let mut pos = start;
+            while let Some(&b) = bytes.get(pos) {
+                if matches!(b, b',' | b'}' | b']' | b' ' | b'\t' | b'\r' | b'\n') {
+                    break;
+                }
+                pos += 1;
+            }
+            if pos > start { Some(pos) } else { None }
+        }
     }
-    None
+}
+
+fn parse_json_string_value(slice: &str) -> Option<String> {
+    let trimmed = slice.trim();
+    scan_json_string(trimmed, 0).map(|(decoded, _)| decoded)
+}
+
+fn parse_json_bool_value(slice: &str) -> Option<bool> {
+    match slice.trim() {
+        "true" => Some(true),
+        "false" => Some(false),
+        _ => None,
+    }
+}
+
+fn parse_json_u64_value(slice: &str) -> Option<u64> {
+    slice.trim().parse::<u64>().ok()
 }
 
 /// 供离线单元测试使用的内存发布源桩。
@@ -406,17 +688,74 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_github_releases_json_and_skips_drafts() {
+    fn parses_github_releases_json_with_assets_and_skips_drafts() {
         let json = r#"[
-            {"tag_name": "v0.4.0-draft", "prerelease": false, "draft": true},
-            {"tag_name": "v0.3.0-rc.1", "prerelease": true, "draft": false},
-            {"tag_name": "v0.2.1", "prerelease": false, "draft": false}
+            {
+                "tag_name": "v0.4.0-draft",
+                "prerelease": false,
+                "draft": true,
+                "assets": [
+                    {
+                        "name": "update-manifest-linux-x64.json",
+                        "browser_download_url": "https://github.com/pengjiaxusz/demo/releases/download/v0.4.0-draft/update-manifest-linux-x64.json",
+                        "size": 1024
+                    }
+                ]
+            },
+            {
+                "tag_name": "v0.3.0-rc.1",
+                "prerelease": true,
+                "draft": false,
+                "body": "Release note mentions \"draft\": true and \"name\": \"fake\"",
+                "author": {"login": "bot", "name": "release-bot"},
+                "assets": [
+                    {
+                        "name": "update-manifest-windows-x64.json",
+                        "browser_download_url": "https://github.com/pengjiaxusz/demo/releases/download/v0.3.0-rc.1/update-manifest-windows-x64.json",
+                        "size": 2048,
+                        "uploader": {"login": "ci", "name": "not-an-asset"}
+                    }
+                ]
+            },
+            {
+                "tag_name": "v0.2.1",
+                "prerelease": false,
+                "draft": false,
+                "assets": [
+                    {
+                        "name": "update-manifest-windows-x64.json",
+                        "browser_download_url": "https://github.com/pengjiaxusz/demo/releases/download/v0.2.1/update-manifest-windows-x64.json",
+                        "size": 1500
+                    },
+                    {
+                        "name": "update-manifest-linux-x64.json",
+                        "browser_download_url": "https://github.com/pengjiaxusz/demo/releases/download/v0.2.1/update-manifest-linux-x64.json",
+                        "size": 1600
+                    }
+                ]
+            }
         ]"#;
         let releases = parse_github_releases_json("pengjiaxusz/demo", json);
         assert_eq!(releases.len(), 2);
+
         assert_eq!(releases[0].tag, "v0.3.0-rc.1");
         assert!(releases[0].prerelease);
+        assert!(!releases[0].draft);
+        assert_eq!(releases[0].assets.len(), 1);
+        assert_eq!(
+            releases[0].assets[0].name,
+            "update-manifest-windows-x64.json"
+        );
+        assert_eq!(releases[0].assets[0].size, 2048);
+        assert!(releases[0].has_asset("update-manifest-windows-x64.json"));
+        assert!(!releases[0].has_asset("update-manifest-linux-x64.json"));
+
         assert_eq!(releases[1].tag, "v0.2.1");
         assert!(!releases[1].prerelease);
+        assert_eq!(releases[1].assets.len(), 2);
+        assert!(releases[1].has_all_assets(&[
+            "update-manifest-windows-x64.json",
+            "update-manifest-linux-x64.json",
+        ]));
     }
 }

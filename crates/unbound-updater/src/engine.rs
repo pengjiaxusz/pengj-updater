@@ -22,8 +22,14 @@ use std::time::Instant;
 
 use unbound_updater_core::{
     ArchiveExtractor, DEFAULT_MAX_OUTPUT_BYTES, ManifestSignatureVerifier, PlanAction,
-    SystemArchiveExtractor, UpdateError, UpdateManifest, UpdatePlan, apply_delta, decompress_bytes,
-    is_safe_relative_path, plan_update, sha256_hex, verify_sha256,
+    ReleaseChannel, SystemArchiveExtractor, UpdateError, UpdateManifest, UpdatePlan, apply_delta,
+    decompress_bytes, is_safe_relative_path, parse_github_releases_json, plan_update, sha256_hex,
+    verify_sha256,
+};
+
+use crate::discovery::{
+    DiscoveredRelease, discover_github_release as discover_github_release_via_client,
+    github_releases_api_url, select_ready_release_for_platform,
 };
 
 use crate::error::{UpdaterError, UpdaterResult};
@@ -157,6 +163,39 @@ pub trait ArtifactFetcher: Send + Sync {
     )> {
         None
     }
+
+    /// 查询 GitHub Releases 列表并筛选当前平台清单资产已真实上传的最高版本。
+    ///
+    /// 默认实现通过 `fetch_bytes` 请求 GitHub Releases API 并解析资产列表（便于离线测试桩复用）；
+    /// 生产实现 [`MirrorArtifactFetcher`] 会直接调用禁用下载镜像重写的 [`MirrorHttpClient`] 与 `ETag` 缓存。
+    fn discover_github_release(
+        &self,
+        repo: &str,
+        channel: ReleaseChannel,
+        target_platform: &str,
+        current_version: Option<&str>,
+        cancel_flag: Option<Arc<AtomicBool>>,
+    ) -> UpdaterResult<Option<DiscoveredRelease>> {
+        let api_url = github_releases_api_url(repo);
+        let resp = match self.fetch_bytes(&api_url, cancel_flag, None) {
+            Ok(resp) => resp,
+            Err(err) if err.is_not_found() => return Ok(None),
+            Err(err) => return Err(err),
+        };
+        let raw_json = String::from_utf8(resp.bytes).map_err(|err| {
+            UpdaterError::CoreUpdate(UpdateError::InvalidManifest(format!(
+                "GitHub releases response is not valid UTF-8: {err}"
+            )))
+        })?;
+        let releases = parse_github_releases_json(repo, &raw_json);
+        select_ready_release_for_platform(
+            repo,
+            &releases,
+            channel,
+            target_platform,
+            current_version,
+        )
+    }
 }
 
 /// 基于 [`MirrorHttpClient`] 的生产级制品下载适配器（默认开启公开只读镜像重写与磁盘断点续传）。
@@ -207,6 +246,24 @@ impl ArtifactFetcher for MirrorArtifactFetcher {
         Option<Arc<Mutex<MirrorHealthTracker>>>,
     )> {
         Some((self.client.profile(), Some(self.client.health_tracker())))
+    }
+
+    fn discover_github_release(
+        &self,
+        repo: &str,
+        channel: ReleaseChannel,
+        target_platform: &str,
+        current_version: Option<&str>,
+        cancel_flag: Option<Arc<AtomicBool>>,
+    ) -> UpdaterResult<Option<DiscoveredRelease>> {
+        discover_github_release_via_client(
+            &self.client,
+            repo,
+            channel,
+            target_platform,
+            current_version,
+            cancel_flag,
+        )
     }
 }
 
@@ -309,6 +366,11 @@ pub struct IncrementalUpdateRequest {
     pub max_concurrent_downloads: usize,
     /// 单文件多线程 HTTP `Range` 分片并发连接数（`0` 时按默认 [`DEFAULT_DOWNLOAD_CONNECTIONS`]）。
     pub max_connections_per_file: usize,
+    /// 可选 GitHub 仓库标识（`owner/repo`）；提供且未设 `manifest_url_override` 时，
+    /// 先走资产真实存在发现，避免发版编译窗口期 404 误报。
+    pub github_repo: Option<String>,
+    /// 目标发布通道（[`ReleaseChannel::Stable`] 或 [`ReleaseChannel::Preview`]）。
+    pub channel: ReleaseChannel,
 }
 
 impl std::fmt::Debug for IncrementalUpdateRequest {
@@ -317,6 +379,8 @@ impl std::fmt::Debug for IncrementalUpdateRequest {
             .field("target_platform", &self.target_platform)
             .field("asset_base_url", &self.asset_base_url)
             .field("manifest_url_override", &self.manifest_url_override)
+            .field("github_repo", &self.github_repo)
+            .field("channel", &self.channel)
             .field("current_version", &self.current_version)
             .field("app_dir", &self.app_dir)
             .field("updates_dir", &self.updates_dir)
@@ -931,7 +995,17 @@ impl UpdateCoordinator {
 
         let result = (|| -> UpdaterResult<UpdateCheckSummary> {
             ensure_not_paused_or_cancelled(&handle)?;
-            let manifest = fetch_and_verify_manifest(fetcher, req, &handle)?;
+            let effective_req = match resolve_request_via_discovery(fetcher, req, &handle)? {
+                Some(resolved) => resolved,
+                None => return Ok(build_up_to_date_summary(req)),
+            };
+            ensure_not_paused_or_cancelled(&handle)?;
+            let manifest = match fetch_and_verify_manifest(fetcher, &effective_req, &handle) {
+                Ok(manifest) => manifest,
+                // 清单拉取返回 HTTP 404 表示当前平台资产尚未就绪，静默返回 UpToDate 绝不报网络故障
+                Err(err) if err.is_not_found() => return Ok(build_up_to_date_summary(req)),
+                Err(err) => return Err(err),
+            };
             ensure_not_paused_or_cancelled(&handle)?;
 
             let plan = plan_update(&req.app_dir, &manifest, Some(&req.current_version))?;
@@ -1051,10 +1125,32 @@ impl UpdateCoordinator {
 
         let result = (|| -> UpdaterResult<StagedUpdateReport> {
             ensure_not_paused_or_cancelled(&handle)?;
-            match fetch_and_verify_manifest(fetcher, req, &handle) {
-                Ok(manifest) => {
-                    self.stage_from_manifest(fetcher, req, &manifest, capability, &handle)
+            let effective_req = match resolve_request_via_discovery(fetcher, req, &handle)? {
+                Some(resolved) => resolved,
+                None => {
+                    if let Some(ref fallback) = req.full_package_fallback {
+                        return self.stage_from_full_package(
+                            fetcher, extractor, req, fallback, capability, &handle,
+                        );
+                    }
+                    return Err(UpdaterError::http_status(
+                        format!(
+                            "no asset-ready release found for platform `{}`",
+                            req.target_platform
+                        ),
+                        404,
+                    ));
                 }
+            };
+            ensure_not_paused_or_cancelled(&handle)?;
+            match fetch_and_verify_manifest(fetcher, &effective_req, &handle) {
+                Ok(manifest) => self.stage_from_manifest(
+                    fetcher,
+                    &effective_req,
+                    &manifest,
+                    capability,
+                    &handle,
+                ),
                 Err(UpdaterError::Cancelled) => Err(UpdaterError::Cancelled),
                 Err(UpdaterError::Paused) => Err(UpdaterError::Paused),
                 Err(manifest_err) => {
@@ -2037,6 +2133,57 @@ fn cache_artifact_path(downloads_dir: &Path, expected_sha256: &str, logical_name
     downloads_dir.join(file_name)
 }
 
+fn resolve_request_via_discovery(
+    fetcher: &dyn ArtifactFetcher,
+    req: &IncrementalUpdateRequest,
+    handle: &ActiveJobHandle,
+) -> UpdaterResult<Option<IncrementalUpdateRequest>> {
+    if req.manifest_url_override.is_some() {
+        return Ok(Some(req.clone()));
+    }
+    let Some(repo) = req
+        .github_repo
+        .as_deref()
+        .map(str::trim)
+        .filter(|r| !r.is_empty())
+    else {
+        return Ok(Some(req.clone()));
+    };
+
+    let Some(discovered) = fetcher.discover_github_release(
+        repo,
+        req.channel,
+        &req.target_platform,
+        Some(&req.current_version),
+        Some(Arc::clone(&handle.cancel_flag)),
+    )?
+    else {
+        return Ok(None);
+    };
+
+    let mut resolved = req.clone();
+    resolved.asset_base_url = discovered.asset_base_url;
+    Ok(Some(resolved))
+}
+
+fn build_up_to_date_summary(req: &IncrementalUpdateRequest) -> UpdateCheckSummary {
+    UpdateCheckSummary {
+        target_version: req.current_version.clone(),
+        published_at: String::new(),
+        update_available: false,
+        delta: UpdateDeltaMetrics {
+            download_bytes: 0,
+            full_package_bytes: 0,
+            saved_bytes: 0,
+            savings_ratio: 0.0,
+            skipped_components: 0,
+            is_incremental: true,
+        },
+        install_capability: detect_install_capability(&req.app_dir),
+        download_links: UpdateDownloadLinks::default(),
+    }
+}
+
 fn fetch_and_verify_manifest(
     fetcher: &dyn ArtifactFetcher,
     req: &IncrementalUpdateRequest,
@@ -2265,6 +2412,7 @@ mod tests {
                 status_code: 200,
                 final_url: url.to_string(),
                 active_mirror_name: None,
+                etag: None,
             })
         }
     }
@@ -2441,6 +2589,8 @@ mod tests {
             }),
             max_concurrent_downloads: DEFAULT_MAX_CONCURRENT_FILES,
             max_connections_per_file: DEFAULT_DOWNLOAD_CONNECTIONS,
+            github_repo: None,
+            channel: ReleaseChannel::Stable,
         };
 
         let finalized = Arc::new(Mutex::new(Vec::<(u64, JobTerminalState)>::new()));
@@ -2527,6 +2677,8 @@ mod tests {
             }),
             max_concurrent_downloads: DEFAULT_MAX_CONCURRENT_FILES,
             max_connections_per_file: DEFAULT_DOWNLOAD_CONNECTIONS,
+            github_repo: None,
+            channel: ReleaseChannel::Stable,
         };
 
         let coordinator = UpdateCoordinator::default();
@@ -2705,6 +2857,8 @@ mod tests {
             full_package_fallback: None,
             max_concurrent_downloads: DEFAULT_MAX_CONCURRENT_FILES,
             max_connections_per_file: DEFAULT_DOWNLOAD_CONNECTIONS,
+            github_repo: None,
+            channel: ReleaseChannel::Stable,
         };
 
         let coordinator = UpdateCoordinator::default();
@@ -2788,6 +2942,8 @@ mod tests {
             }),
             max_concurrent_downloads: DEFAULT_MAX_CONCURRENT_FILES,
             max_connections_per_file: DEFAULT_DOWNLOAD_CONNECTIONS,
+            github_repo: None,
+            channel: ReleaseChannel::Stable,
         };
 
         let coordinator = UpdateCoordinator::default();
@@ -3499,6 +3655,8 @@ mod tests {
             full_package_fallback: None,
             max_concurrent_downloads: 4,
             max_connections_per_file: DEFAULT_DOWNLOAD_CONNECTIONS,
+            github_repo: None,
+            channel: ReleaseChannel::Stable,
         };
 
         let coordinator = UpdateCoordinator::default();
@@ -3575,6 +3733,8 @@ mod tests {
             }),
             max_concurrent_downloads: DEFAULT_MAX_CONCURRENT_FILES,
             max_connections_per_file: DEFAULT_DOWNLOAD_CONNECTIONS,
+            github_repo: None,
+            channel: ReleaseChannel::Stable,
         };
 
         let coordinator = UpdateCoordinator::default();
@@ -3688,6 +3848,199 @@ mod tests {
             .collect();
         assert_eq!(manifest_paths, vec!["added.txt", "app.bin"]);
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn check_incremental_update_with_github_repo_verifies_assets_and_channels() {
+        let root = unique_dir("github-discovery-check");
+        let app_dir = root.join("app");
+        let updates_dir = root.join("updates");
+        fs::create_dir_all(&app_dir).unwrap();
+        fs::create_dir_all(&updates_dir).unwrap();
+        let old_bin = b"app-v1.5.0".to_vec();
+        fs::write(app_dir.join("app.bin"), &old_bin).unwrap();
+        let updater_bin = app_dir.join("unbound-updater");
+        fs::write(&updater_bin, b"updater").unwrap();
+
+        let releases_json = r#"[
+            {
+                "tag_name": "v2.0.0-draft",
+                "draft": true,
+                "prerelease": false,
+                "assets": [
+                    {
+                        "name": "update-manifest-linux-x64.json",
+                        "browser_download_url": "https://github.com/unbound-ui/demo/releases/download/v2.0.0-draft/update-manifest-linux-x64.json",
+                        "size": 120
+                    }
+                ]
+            },
+            {
+                "tag_name": "v1.6.0-rc.1",
+                "draft": false,
+                "prerelease": true,
+                "assets": [
+                    {
+                        "name": "update-manifest-windows-x64.json",
+                        "browser_download_url": "https://github.com/unbound-ui/demo/releases/download/v1.6.0-rc.1/update-manifest-windows-x64.json",
+                        "size": 256
+                    }
+                ]
+            },
+            {
+                "tag_name": "v1.5.0",
+                "draft": false,
+                "prerelease": false,
+                "assets": [
+                    {
+                        "name": "update-manifest-windows-x64.json",
+                        "browser_download_url": "https://github.com/unbound-ui/demo/releases/download/v1.5.0/update-manifest-windows-x64.json",
+                        "size": 256
+                    },
+                    {
+                        "name": "update-manifest-linux-x64.json",
+                        "browser_download_url": "https://github.com/unbound-ui/demo/releases/download/v1.5.0/update-manifest-linux-x64.json",
+                        "size": 256
+                    }
+                ]
+            }
+        ]"#;
+
+        let win_manifest = UpdateManifest {
+            schema_version: 1,
+            version: String::from("1.6.0-rc.1"),
+            channel: String::from("preview"),
+            platform: String::from("windows-x64"),
+            published_at: String::from("2026-12-18T00:00:00Z"),
+            components: Vec::new(),
+            files: vec![unbound_updater_core::ManifestFile {
+                path: String::from("app.bin"),
+                component: String::from("core"),
+                sha256: sha256_hex(b"app-v1.6.0-rc.1"),
+                size: 15,
+                executable: true,
+                archive_url: String::from(
+                    "https://github.com/unbound-ui/demo/releases/download/v1.6.0-rc.1/app.bin",
+                ),
+                archive_sha256: sha256_hex(b"app-v1.6.0-rc.1"),
+                archive_size: 15,
+                compression: String::from("none"),
+            }],
+            deltas: Vec::new(),
+            removed_files: Vec::new(),
+            full_package: None,
+            signature_ed25519_hex: None,
+        };
+
+        let fetcher = MemoryFetcher::new()
+            .insert(
+                "https://api.github.com/repos/unbound-ui/demo/releases?per_page=20",
+                releases_json.as_bytes().to_vec(),
+            )
+            .insert(
+                "https://github.com/unbound-ui/demo/releases/download/v1.6.0-rc.1/update-manifest-windows-x64.json",
+                win_manifest.to_json_pretty().into_bytes(),
+            );
+
+        let base_req = IncrementalUpdateRequest {
+            target_platform: String::from("linux-x64"),
+            asset_base_url: String::from(
+                "https://github.com/unbound-ui/demo/releases/latest/download",
+            ),
+            manifest_url_override: None,
+            current_version: String::from("1.5.0"),
+            app_dir: app_dir.clone(),
+            updates_dir: updates_dir.clone(),
+            updater_binary: updater_bin,
+            relaunch_exe: app_dir.join("app.bin"),
+            signature_verifier: None,
+            full_package_fallback: None,
+            max_concurrent_downloads: DEFAULT_MAX_CONCURRENT_FILES,
+            max_connections_per_file: DEFAULT_DOWNLOAD_CONNECTIONS,
+            github_repo: Some(String::from("unbound-ui/demo")),
+            channel: ReleaseChannel::Preview,
+        };
+
+        // 1. Linux 在 Preview 通道遇到 Windows 已发但 Linux 仍在编译 -> 静默返回 UpToDate，绝不报错
+        let coordinator = UpdateCoordinator::default();
+        let linux_summary = coordinator
+            .check_incremental_update(&fetcher, &base_req, None)
+            .expect("linux preview check should silently succeed as UpToDate");
+        assert!(!linux_summary.update_available);
+        assert_eq!(coordinator.phase(), CoordinatorPhase::UpToDate);
+
+        // 2. Windows 在 Preview 通道正常发现 v1.6.0-rc.1
+        let mut win_req = base_req.clone();
+        win_req.target_platform = String::from("windows-x64");
+        let win_summary = coordinator
+            .check_incremental_update(&fetcher, &win_req, None)
+            .expect("windows preview check should discover v1.6.0-rc.1");
+        assert!(win_summary.update_available);
+        assert_eq!(win_summary.target_version, "1.6.0-rc.1");
+
+        // 3. Windows 在 Stable 通道忽略 Preview，静默返回 UpToDate
+        let mut win_stable_req = win_req;
+        win_stable_req.channel = ReleaseChannel::Stable;
+        let stable_summary = coordinator
+            .check_incremental_update(&fetcher, &win_stable_req, None)
+            .expect("windows stable check should ignore preview");
+        assert!(!stable_summary.update_available);
+        assert_eq!(coordinator.phase(), CoordinatorPhase::UpToDate);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn check_incremental_update_treats_manifest_404_as_up_to_date_without_network_error() {
+        let root = unique_dir("manifest-404-up-to-date");
+        let app_dir = root.join("app");
+        let updates_dir = root.join("updates");
+        fs::create_dir_all(&app_dir).unwrap();
+        fs::create_dir_all(&updates_dir).unwrap();
+        let updater_bin = app_dir.join("unbound-updater");
+        fs::write(&updater_bin, b"updater").unwrap();
+
+        struct NotFoundFetcher;
+        impl ArtifactFetcher for NotFoundFetcher {
+            fn fetch_bytes(
+                &self,
+                url: &str,
+                _cancel_flag: Option<Arc<AtomicBool>>,
+                _on_chunk: Option<DownloadChunkCallback<'_>>,
+            ) -> UpdaterResult<HttpDownloadResponse> {
+                Err(UpdaterError::http_status(
+                    format!("http status 404 from `{url}`"),
+                    404,
+                ))
+            }
+        }
+
+        let req = IncrementalUpdateRequest {
+            target_platform: String::from("linux-x64"),
+            asset_base_url: String::from(
+                "https://github.com/unbound-ui/demo/releases/latest/download",
+            ),
+            manifest_url_override: None,
+            current_version: String::from("1.5.0"),
+            app_dir: app_dir.clone(),
+            updates_dir,
+            updater_binary: updater_bin,
+            relaunch_exe: app_dir.join("app.bin"),
+            signature_verifier: None,
+            full_package_fallback: None,
+            max_concurrent_downloads: DEFAULT_MAX_CONCURRENT_FILES,
+            max_connections_per_file: DEFAULT_DOWNLOAD_CONNECTIONS,
+            github_repo: None,
+            channel: ReleaseChannel::Stable,
+        };
+
+        let coordinator = UpdateCoordinator::default();
+        let summary = coordinator
+            .check_incremental_update(&NotFoundFetcher, &req, None)
+            .expect("manifest 404 must not fail as network error");
+        assert!(!summary.update_available);
+        assert_eq!(summary.target_version, "1.5.0");
+        assert_eq!(coordinator.phase(), CoordinatorPhase::UpToDate);
         let _ = fs::remove_dir_all(&root);
     }
 }
