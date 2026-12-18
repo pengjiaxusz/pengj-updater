@@ -46,6 +46,7 @@ pub use transport::{
     FileDownloadResponse, HttpDownloadResponse, MAX_DOWNLOAD_CONNECTIONS, MirrorHttpClient,
     MirrorRequestOptions, ParsedContentRange, ResumableChunkMeta, ResumableDownloadRequest,
     ResumablePartMeta, RetryPolicy, build_reqwest_client, parse_content_range,
-    parse_retry_after_header, part_file_path, part_meta_path, shared_mirror_race_cache,
+    parse_retry_after_header, part_file_path, part_meta_path, sanitize_http_user_agent,
+    shared_mirror_race_cache,
     strip_sensitive_auth_headers,
 };

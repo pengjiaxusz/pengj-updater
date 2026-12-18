@@ -456,9 +456,10 @@ impl MirrorHttpClient {
         user_agent: impl Into<String>,
     ) -> UpdaterResult<Self> {
         profile.validate()?;
-        let ua = user_agent.into();
-        let proxied_client = build_reqwest_client(&profile.proxy, false, &ua)?;
-        let direct_client = build_reqwest_client(&profile.proxy, true, &ua)?;
+        let raw_ua = user_agent.into();
+        let proxied_client = build_reqwest_client(&profile.proxy, false, &raw_ua)?;
+        let direct_client = build_reqwest_client(&profile.proxy, true, &raw_ua)?;
+        let ua = sanitize_http_user_agent(&raw_ua);
         Ok(Self {
             profile,
             user_agent: ua,
@@ -3198,14 +3199,67 @@ pub fn strip_sensitive_auth_headers(headers: &mut HeaderMap) {
     headers.remove(custom_auth);
 }
 
+/// 将原始 User-Agent 字符串规范化为严格符合 RFC 9110 可见 ASCII（`0x20..=0x7E`）的安全值。
+///
+/// `http::HeaderValue::from_str` 会放行 RFC 7230 `obs-text`（`0x80..=0xFF`，例如中文 UTF-8 字节），
+/// 但 GitHub Release 资产底层 Azure Blob Storage（`release-assets.githubusercontent.com`）与
+/// 多数边缘代理节点会对含非 ASCII 字节的 `User-Agent` 直接返回 HTTP 400 Bad Request。
+/// 本函数保留合法 ASCII 标识，对含非 ASCII 的产品段降级回退到 `unbound-updater` 并保留合法版本后缀。
+#[must_use]
+pub fn sanitize_http_user_agent(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if !trimmed.is_empty()
+        && trimmed.bytes().all(|b| matches!(b, 0x20..=0x7E))
+        && !trimmed.starts_with('/')
+    {
+        return trimmed.to_owned();
+    }
+
+    let sanitize_segment = |segment: &str| -> String {
+        let filtered: String = segment
+            .chars()
+            .filter(|c| c.is_ascii_graphic() || *c == ' ')
+            .collect();
+        filtered.split_whitespace().collect::<Vec<_>>().join(" ")
+    };
+
+    if let Some((product, rest)) = trimmed.split_once('/') {
+        let clean_product = sanitize_segment(product);
+        let clean_rest = sanitize_segment(rest);
+        let effective_product = if clean_product.chars().any(|c| c.is_ascii_alphanumeric()) {
+            clean_product
+        } else {
+            String::from("unbound-updater")
+        };
+        if clean_rest.is_empty() {
+            effective_product
+        } else {
+            format!("{effective_product}/{clean_rest}")
+        }
+    } else {
+        let clean = sanitize_segment(trimmed);
+        if clean.chars().any(|c| c.is_ascii_alphanumeric()) {
+            clean
+        } else {
+            String::from("unbound-updater")
+        }
+    }
+}
+
 /// 根据 [`NetworkProxyConfig`] 构建统一出站 `reqwest::blocking::Client`。
 pub fn build_reqwest_client(
     proxy_cfg: &NetworkProxyConfig,
     force_direct: bool,
     user_agent: &str,
 ) -> UpdaterResult<Client> {
+    if user_agent.bytes().any(|b| b < 0x20 || b == 0x7F) {
+        return Err(UpdaterError::InvalidConfig(String::from(
+            "invalid User-Agent header value: contains ASCII control characters",
+        )));
+    }
+    let sanitized_ua = sanitize_http_user_agent(user_agent);
     let mut default_headers = HeaderMap::new();
-    let ua_val = HeaderValue::from_str(user_agent).map_err(|err| {
+    let ua_val = HeaderValue::from_str(&sanitized_ua).map_err(|err| {
         UpdaterError::InvalidConfig(format!("invalid User-Agent header value: {err}"))
     })?;
     default_headers.insert(USER_AGENT, ua_val);
@@ -5160,5 +5214,76 @@ Connection: close
         let _ = origin_handle.join();
         let _ = slow_handle.join();
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sanitize_http_user_agent_normalizes_non_ascii_and_preserves_ascii() {
+        assert_eq!(sanitize_http_user_agent("Dunting/0.1.67"), "Dunting/0.1.67");
+        assert_eq!(sanitize_http_user_agent("Chahu/0.1.0"), "Chahu/0.1.0");
+        assert_eq!(
+            sanitize_http_user_agent("茶壶渲染调试器/0.1.0"),
+            "unbound-updater/0.1.0"
+        );
+        assert_eq!(sanitize_http_user_agent("茶壶渲染调试器"), "unbound-updater");
+        assert_eq!(
+            sanitize_http_user_agent("Chahu 茶壶/0.1.13"),
+            "Chahu/0.1.13"
+        );
+        assert_eq!(sanitize_http_user_agent("/0.1.0"), "unbound-updater/0.1.0");
+        assert_eq!(sanitize_http_user_agent("   "), "unbound-updater");
+    }
+
+    #[test]
+    fn mirror_http_client_sanitizes_non_ascii_user_agent_on_wire_and_rejects_control_chars() {
+        let mut profile = SharedNetworkProfile::default();
+        profile.proxy.mode = ProxyMode::Direct;
+
+        // 控制字符注入必须继续被拒绝
+        let err = MirrorHttpClient::new(profile.clone(), "bad\r\nInjected: 1")
+            .expect_err("control characters in User-Agent must be rejected");
+        assert!(matches!(err, UpdaterError::InvalidConfig(_)));
+
+        // 非 ASCII 应用名必须在真实 HTTP 请求中降级为合法纯 ASCII User-Agent
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+            let ua_line = req
+                .lines()
+                .find(|line| line.to_ascii_lowercase().starts_with("user-agent:"))
+                .unwrap_or("")
+                .to_owned();
+            let is_strict_ascii = ua_line.is_ascii()
+                && ua_line.to_ascii_lowercase().contains("unbound-updater/0.1.0");
+            let response = if is_strict_ascii {
+                "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+            } else {
+                "HTTP/1.1 400 Bad Request\r\nContent-Length: 3\r\nConnection: close\r\n\r\nbad"
+            };
+            let _ = stream.write_all(response.as_bytes());
+            let _ = stream.flush();
+            ua_line
+        });
+
+        let client = MirrorHttpClient::new(profile, "茶壶渲染调试器/0.1.0").unwrap();
+        assert_eq!(client.user_agent(), "unbound-updater/0.1.0");
+        let resp = client
+            .get_bytes(
+                &format!("http://{addr}/update-manifest-windows-x64.json"),
+                &MirrorRequestOptions::public_read_only(),
+            )
+            .unwrap();
+        assert_eq!(resp.bytes, b"ok");
+        let observed_ua = handle.join().unwrap();
+        assert!(
+            observed_ua.is_ascii()
+                && observed_ua
+                    .to_ascii_lowercase()
+                    .contains("unbound-updater/0.1.0"),
+            "unexpected wire User-Agent: {observed_ua}"
+        );
     }
 }
