@@ -5279,6 +5279,7 @@ Connection: close
             .get_bytes(
                 &format!("http://{addr}/update-manifest-windows-x64.json"),
                 &MirrorRequestOptions::public_read_only(),
+                None,
             )
             .unwrap();
         assert_eq!(resp.bytes, b"ok");
