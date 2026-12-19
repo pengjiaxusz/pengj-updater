@@ -1,7 +1,7 @@
 //! URL 镜像重写规则（[`UrlMirrorRule`]）、受控内置 GitHub 镜像预设与会话降权防环路路由引擎。
 //!
 //! 安全与行为约束：
-//! - [`UrlMirrorRule::builtin_github_mirrors`] 提供 2 条受控内置公开 HTTPS GitHub 镜像预设，
+//! - [`UrlMirrorRule::builtin_github_mirrors`] 提供 7 条受控内置公开 HTTPS GitHub 镜像预设，
 //!   严格限定主机白名单与 HTTPS-only，且仅对显式声明 `allow_mirror = true` 的公开只读请求生效；
 //! - 发生镜像重写或跨域重定向时强制剥离敏感认证头，下载制品终态强制执行 SHA-256 校验；
 //! - [`UrlMirrorRule::common_source_skeletons`] 仍保留空白骨架，供用户按需配置其他自定义镜像源；
@@ -10,7 +10,7 @@
 //! - 每次请求维护已尝试规则 ID 集合，防止 302 重定向链引发重写环路，并结合 [`MirrorHealthTracker`]
 //!   实现会话内失败降权与临时熔断自动回退。
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::time::{Duration, Instant};
 
@@ -879,14 +879,16 @@ fn is_github_probe_host(host: &str) -> bool {
 }
 
 impl UrlMirrorRule {
-    /// 生成内置的分级公开 HTTPS GitHub 镜像预设池（5 条多运营商/多 CDN 节点）。
+    /// 生成内置的分级公开 HTTPS GitHub 镜像预设池（7 条多运营商/多 CDN 节点）。
     ///
     /// 分级顺序：
     /// 1. `hk.gh-proxy.org`（三网直连香港节点，priority 10）
-    /// 2. `edgeone.gh-proxy.org`（腾讯云 EdgeOne，仅匹配 Releases/Archive 主机以避开 raw 502，priority 20）
-    /// 3. `cdn.gh-proxy.org`（Fastly CDN，亚太/全球加速，priority 30）
-    /// 4. `ghfast.top`（独立第三方运营冗余，priority 40）
-    /// 5. `gh-proxy.org`（Cloudflare 兜底节点，priority 50）
+    /// 2. `v4.gh-proxy.org`（IPv4 优选直连节点，priority 12）
+    /// 3. `v6.gh-proxy.org`（IPv6 优选直连节点，priority 15）
+    /// 4. `edgeone.gh-proxy.org`（腾讯云 EdgeOne，仅匹配 Releases/Archive 主机以避开 raw 502，priority 20）
+    /// 5. `cdn.gh-proxy.org`（Fastly CDN，亚太/全球加速，priority 30）
+    /// 6. `gh-proxy.org`（Cloudflare 兜底节点，priority 50）
+    /// 7. `ghfast.top`（独立第三方运营冗余，降权至内置最低优先级，priority 90）
     ///
     /// 所有内置规则均固定为 `PrefixWrap`、`enabled = true`、`bypass_proxy = true`、
     /// `fallback_to_origin = true`、`builtin = true`，并严格限定 HTTPS-only 与主机白名单。
@@ -910,6 +912,32 @@ impl UrlMirrorRule {
                 match_patterns: full_patterns.clone(),
                 target: String::from("https://hk.gh-proxy.org/"),
                 priority: 10,
+                bypass_proxy: true,
+                fallback_to_origin: true,
+                last_latency_ms: None,
+                builtin: true,
+            },
+            Self {
+                id: format!("{BUILTIN_GITHUB_MIRROR_ID_PREFIX}gh-proxy-v4"),
+                name: String::from("GitHub Mirror (IPv4 Direct · gh-proxy.org)"),
+                enabled: true,
+                mode: MirrorRuleMode::PrefixWrap,
+                match_patterns: full_patterns.clone(),
+                target: String::from("https://v4.gh-proxy.org/"),
+                priority: 12,
+                bypass_proxy: true,
+                fallback_to_origin: true,
+                last_latency_ms: None,
+                builtin: true,
+            },
+            Self {
+                id: format!("{BUILTIN_GITHUB_MIRROR_ID_PREFIX}gh-proxy-v6"),
+                name: String::from("GitHub Mirror (IPv6 Direct · gh-proxy.org)"),
+                enabled: true,
+                mode: MirrorRuleMode::PrefixWrap,
+                match_patterns: full_patterns.clone(),
+                target: String::from("https://v6.gh-proxy.org/"),
+                priority: 15,
                 bypass_proxy: true,
                 fallback_to_origin: true,
                 last_latency_ms: None,
@@ -942,26 +970,26 @@ impl UrlMirrorRule {
                 builtin: true,
             },
             Self {
-                id: format!("{BUILTIN_GITHUB_MIRROR_ID_PREFIX}ghfast"),
-                name: String::from("GitHub Mirror (ghfast.top)"),
+                id: format!("{BUILTIN_GITHUB_MIRROR_ID_PREFIX}gh-proxy"),
+                name: String::from("GitHub Mirror (Cloudflare · gh-proxy.org)"),
                 enabled: true,
                 mode: MirrorRuleMode::PrefixWrap,
                 match_patterns: full_patterns.clone(),
-                target: String::from("https://ghfast.top/"),
-                priority: 40,
+                target: String::from("https://gh-proxy.org/"),
+                priority: 50,
                 bypass_proxy: true,
                 fallback_to_origin: true,
                 last_latency_ms: None,
                 builtin: true,
             },
             Self {
-                id: format!("{BUILTIN_GITHUB_MIRROR_ID_PREFIX}gh-proxy"),
-                name: String::from("GitHub Mirror (Cloudflare · gh-proxy.org)"),
+                id: format!("{BUILTIN_GITHUB_MIRROR_ID_PREFIX}ghfast"),
+                name: String::from("GitHub Mirror (ghfast.top)"),
                 enabled: true,
                 mode: MirrorRuleMode::PrefixWrap,
                 match_patterns: full_patterns,
-                target: String::from("https://gh-proxy.org/"),
-                priority: 50,
+                target: String::from("https://ghfast.top/"),
+                priority: 90,
                 bypass_proxy: true,
                 fallback_to_origin: true,
                 last_latency_ms: None,
@@ -1097,11 +1125,21 @@ impl UrlMirrorRule {
         // 1. GitHub 多线路公开镜像（PrefixWrap）
         let github_sample =
             "https://github.com/unbound-ui/unbound-ui/releases/download/v1.0.0/app.zip";
-        let github_preset_meta: [(&str, &str, &str); 5] = [
+        let github_preset_meta: [(&str, &str, &str); 7] = [
             (
                 "preset-github-hk",
                 "GitHub Releases · HK Direct (gh-proxy.org)",
                 "Hong Kong direct route for GitHub Releases and Raw via PrefixWrap.",
+            ),
+            (
+                "preset-github-v4",
+                "GitHub Releases · IPv4 Direct (gh-proxy.org)",
+                "IPv4 preferred direct route for GitHub Releases and Raw via PrefixWrap.",
+            ),
+            (
+                "preset-github-v6",
+                "GitHub Releases · IPv6 Direct (gh-proxy.org)",
+                "IPv6 preferred direct route for GitHub Releases and Raw via PrefixWrap.",
             ),
             (
                 "preset-github-edgeone",
@@ -1114,14 +1152,14 @@ impl UrlMirrorRule {
                 "Fastly global CDN route for GitHub Releases and Raw via PrefixWrap.",
             ),
             (
-                "preset-github-ghfast",
-                "GitHub Releases · ghfast.top",
-                "Independent third-party GitHub mirror via PrefixWrap.",
-            ),
-            (
                 "preset-github-cloudflare",
                 "GitHub Releases · Cloudflare (gh-proxy.org)",
                 "Cloudflare fallback route for GitHub Releases and Raw via PrefixWrap.",
+            ),
+            (
+                "preset-github-ghfast",
+                "GitHub Releases · ghfast.top",
+                "Lowest-priority independent third-party GitHub mirror via PrefixWrap.",
             ),
         ];
 
@@ -1884,6 +1922,34 @@ pub fn sort_rules_by_latency(rules: &mut [UrlMirrorRule]) {
     }
 }
 
+/// 按已播种 builtin ID 集合幂等增补新增的内置镜像规则。
+///
+/// - 仅追加从未出现在 `seeded_ids` 中、且当前 `rules` 里也不存在同 ID 的内置规则；
+/// - 已在 `seeded_ids` 中的规则（即使用户已删除、禁用、编辑或改排）绝不复活或覆写；
+/// - 追加后将所有未曾记录的内置 ID 写入 `seeded_ids`，保证重复调用严格幂等；
+/// - 返回本次新追加的规则数量。
+pub fn supplement_builtin_mirrors(
+    rules: &mut Vec<UrlMirrorRule>,
+    seeded_ids: &mut BTreeSet<String>,
+    builtins: &[UrlMirrorRule],
+) -> usize {
+    let existing_ids: HashSet<String> = rules.iter().map(|rule| rule.id.clone()).collect();
+    let mut added = 0;
+
+    for builtin in builtins {
+        if seeded_ids.contains(&builtin.id) {
+            continue;
+        }
+        if !existing_ids.contains(&builtin.id) {
+            rules.push(builtin.clone());
+            added += 1;
+        }
+        seeded_ids.insert(builtin.id.clone());
+    }
+
+    added
+}
+
 /// 判断两个 URL 是否同源（scheme、host、有效端口完全一致）。
 #[must_use]
 pub fn is_same_origin(a: &Url, b: &Url) -> bool {
@@ -1899,17 +1965,19 @@ mod tests {
     #[test]
     fn builtin_github_mirrors_are_https_only_and_strictly_host_whitelisted() {
         let builtins = UrlMirrorRule::builtin_github_mirrors();
-        assert_eq!(builtins.len(), 5);
+        assert_eq!(builtins.len(), 7);
 
         let expected_targets = [
             ("https://hk.gh-proxy.org/", BUILTIN_GITHUB_MATCH_HOSTS),
+            ("https://v4.gh-proxy.org/", BUILTIN_GITHUB_MATCH_HOSTS),
+            ("https://v6.gh-proxy.org/", BUILTIN_GITHUB_MATCH_HOSTS),
             (
                 "https://edgeone.gh-proxy.org/",
                 BUILTIN_GITHUB_RELEASE_MATCH_HOSTS,
             ),
             ("https://cdn.gh-proxy.org/", BUILTIN_GITHUB_MATCH_HOSTS),
-            ("https://ghfast.top/", BUILTIN_GITHUB_MATCH_HOSTS),
             ("https://gh-proxy.org/", BUILTIN_GITHUB_MATCH_HOSTS),
+            ("https://ghfast.top/", BUILTIN_GITHUB_MATCH_HOSTS),
         ];
         for (rule, (expected_target, expected_hosts)) in builtins.iter().zip(expected_targets) {
             assert!(rule.builtin);
@@ -1930,7 +1998,21 @@ mod tests {
             );
         }
 
-        // Release/Archive 主机应命中全部 5 条内置镜像，raw.githubusercontent.com 应排除 EdgeOne（命中 4 条）
+        // ghfast.top 必须为内置规则最低优先级
+        let max_priority = builtins.iter().map(|r| r.priority).max().unwrap();
+        let ghfast = builtins
+            .iter()
+            .find(|r| r.id == "builtin-github-ghfast")
+            .unwrap();
+        assert_eq!(ghfast.priority, max_priority);
+        assert!(
+            builtins
+                .iter()
+                .filter(|r| r.id != "builtin-github-ghfast")
+                .all(|r| r.priority < ghfast.priority)
+        );
+
+        // Release/Archive 主机应命中全部 7 条内置镜像，raw.githubusercontent.com 应排除 EdgeOne（命中 6 条）
         let release_urls = [
             "https://github.com/org/repo/releases/download/v1.0.0/app.zip?sig=1",
             "https://objects.githubusercontent.com/github-production-release-asset/123?X-Amz-Signature=abc",
@@ -1940,18 +2022,27 @@ mod tests {
         for raw in release_urls {
             let origin = Url::parse(raw).unwrap();
             let candidates = build_rewrite_candidates(&builtins, &origin, &attempted);
-            assert_eq!(candidates.len(), 5, "expected 5 candidates for {raw}");
+            assert_eq!(candidates.len(), 7, "expected 7 candidates for {raw}");
             assert_eq!(
                 candidates[0].rewritten_url.as_str(),
                 format!("https://hk.gh-proxy.org/{raw}")
             );
+            assert_eq!(
+                candidates[1].rewritten_url.as_str(),
+                format!("https://v4.gh-proxy.org/{raw}")
+            );
+            assert_eq!(
+                candidates[2].rewritten_url.as_str(),
+                format!("https://v6.gh-proxy.org/{raw}")
+            );
+            assert_eq!(candidates.last().unwrap().rule_id, "builtin-github-ghfast");
             assert!(candidates.iter().all(|c| c.is_builtin));
         }
 
         let raw_url =
             Url::parse("https://raw.githubusercontent.com/org/repo/main/manifest.json").unwrap();
         let raw_candidates = build_rewrite_candidates(&builtins, &raw_url, &attempted);
-        assert_eq!(raw_candidates.len(), 4);
+        assert_eq!(raw_candidates.len(), 6);
         assert!(
             raw_candidates
                 .iter()
@@ -2703,5 +2794,103 @@ target = "https://mirror.example/"
 "#;
         let legacy: UrlMirrorRule = toml::from_str(legacy_toml).unwrap();
         assert_eq!(legacy.mode, MirrorRuleMode::PrefixWrap);
+    }
+
+    #[test]
+    fn supplement_builtin_mirrors_is_idempotent_and_preserves_user_edits() {
+        let builtins = UrlMirrorRule::builtin_github_mirrors();
+        // 模拟已播种过旧 5 条内置集合的老用户：
+        // - 已删除 builtin-github-gh-proxy-hk
+        // - 已禁用 builtin-github-gh-proxy-cdn
+        // - 已改排并编辑 builtin-github-ghfast
+        let old_seeded_ids: BTreeSet<String> = [
+            "builtin-github-gh-proxy-hk",
+            "builtin-github-gh-proxy-edgeone",
+            "builtin-github-gh-proxy-cdn",
+            "builtin-github-gh-proxy",
+            "builtin-github-ghfast",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+
+        let mut rules: Vec<UrlMirrorRule> = builtins
+            .iter()
+            .filter(|r| old_seeded_ids.contains(&r.id) && r.id != "builtin-github-gh-proxy-hk")
+            .cloned()
+            .collect();
+        if let Some(cdn) = rules
+            .iter_mut()
+            .find(|r| r.id == "builtin-github-gh-proxy-cdn")
+        {
+            cdn.enabled = false;
+        }
+        if let Some(ghfast) = rules.iter_mut().find(|r| r.id == "builtin-github-ghfast") {
+            ghfast.priority = 7;
+            ghfast.name = String::from("User Tuned ghfast");
+        }
+
+        let mut seeded_ids = old_seeded_ids;
+        let added_first = supplement_builtin_mirrors(&mut rules, &mut seeded_ids, &builtins);
+        assert_eq!(added_first, 2);
+
+        // 仅新增 v4/v6，已删除的 hk 不被复活
+        assert!(rules.iter().any(|r| r.id == "builtin-github-gh-proxy-v4"));
+        assert!(rules.iter().any(|r| r.id == "builtin-github-gh-proxy-v6"));
+        assert!(!rules.iter().any(|r| r.id == "builtin-github-gh-proxy-hk"));
+
+        // 已禁用/改排/编辑的既有规则保持原样
+        let cdn = rules
+            .iter()
+            .find(|r| r.id == "builtin-github-gh-proxy-cdn")
+            .unwrap();
+        assert!(!cdn.enabled);
+        let ghfast = rules
+            .iter()
+            .find(|r| r.id == "builtin-github-ghfast")
+            .unwrap();
+        assert_eq!(ghfast.priority, 7);
+        assert_eq!(ghfast.name, "User Tuned ghfast");
+
+        // 重复执行必须严格幂等（无新增、无重复、无优先级漂移）
+        let snapshot = rules.clone();
+        let added_second = supplement_builtin_mirrors(&mut rules, &mut seeded_ids, &builtins);
+        assert_eq!(added_second, 0);
+        assert_eq!(rules, snapshot);
+        assert_eq!(seeded_ids.len(), builtins.len());
+    }
+
+    #[test]
+    fn multi_source_presets_include_v4_v6_and_rank_ghfast_lowest() {
+        let presets = UrlMirrorRule::multi_source_presets();
+        let v4 = presets
+            .iter()
+            .find(|p| p.preset_id == "preset-github-v4")
+            .expect("preset-github-v4 must exist");
+        let v6 = presets
+            .iter()
+            .find(|p| p.preset_id == "preset-github-v6")
+            .expect("preset-github-v6 must exist");
+        let ghfast = presets
+            .iter()
+            .find(|p| p.preset_id == "preset-github-ghfast")
+            .expect("preset-github-ghfast must exist");
+
+        assert_eq!(v4.rule.target, "https://v4.gh-proxy.org/");
+        assert_eq!(v6.rule.target, "https://v6.gh-proxy.org/");
+        assert_eq!(ghfast.rule.target, "https://ghfast.top/");
+        assert!(v4.rule.priority < ghfast.rule.priority);
+        assert!(v6.rule.priority < ghfast.rule.priority);
+        for p in presets
+            .iter()
+            .filter(|p| p.category == MirrorPresetCategory::GitHubReleases)
+        {
+            assert!(
+                p.rule.priority <= ghfast.rule.priority,
+                "ghfast must have the lowest GitHub preset priority, got {} for {}",
+                p.rule.priority,
+                p.preset_id
+            );
+        }
     }
 }

@@ -32,9 +32,9 @@ use url::Url;
 
 use crate::error::{UpdaterError, UpdaterResult};
 use crate::network::mirror::{
-    LocalRegionHint, MirrorHealthTracker, MirrorLatencyBand, MirrorProbeResult, MirrorRaceCache,
-    MirrorRaceMeasurement, MirrorRoutingMode, UrlMirrorRule, build_rewrite_candidates_with_health,
-    detect_local_region_hint, is_same_origin,
+    DEFAULT_GITHUB_PROBE_ORIGIN_URL, LocalRegionHint, MirrorHealthTracker, MirrorLatencyBand,
+    MirrorProbeResult, MirrorRaceCache, MirrorRaceMeasurement, MirrorRoutingMode, UrlMirrorRule,
+    build_rewrite_candidates_with_health, detect_local_region_hint, is_same_origin,
 };
 use crate::network::profile::{SharedNetworkProfile, write_file_atomic_private};
 use unbound_updater_core::ManifestSignatureVerifier;
@@ -2744,6 +2744,201 @@ impl MirrorHttpClient {
             )),
         })
     }
+
+    /// 整体分层连通性自检：当显式目标地址（如清单 URL）返回 `HTTP 404` 时，
+    /// 自动回退探测 [`DEFAULT_GITHUB_PROBE_ORIGIN_URL`]，区分
+    /// 「网络与镜像节点可达但目标清单 404」与「网络/TLS 不可达」。
+    #[must_use]
+    pub fn check_connectivity(
+        &self,
+        target_url: &str,
+        options: &MirrorRequestOptions,
+    ) -> ConnectivityCheckResult {
+        self.check_connectivity_with_fallback(target_url, DEFAULT_GITHUB_PROBE_ORIGIN_URL, options)
+    }
+
+    /// 带显式回退探针 URL 的分层连通性自检（供自定义仓库或本地 mock 测试复用）。
+    #[must_use]
+    pub fn check_connectivity_with_fallback(
+        &self,
+        target_url: &str,
+        fallback_probe_url: &str,
+        options: &MirrorRequestOptions,
+    ) -> ConnectivityCheckResult {
+        let primary_started = Instant::now();
+        match self.get_bytes(target_url, options, None) {
+            Ok(resp) => ConnectivityCheckResult {
+                status: ConnectivityCheckStatus::Reachable,
+                latency_ms: Some(primary_started.elapsed().as_millis() as u64),
+                primary_url: target_url.to_string(),
+                primary_status_code: Some(resp.status_code),
+                primary_error: None,
+                fallback_url: None,
+                fallback_status_code: None,
+                fallback_error: None,
+                active_mirror_name: resp.active_mirror_name,
+                final_url: Some(resp.final_url),
+            },
+            Err(primary_err) => {
+                let fallback_trimmed = fallback_probe_url.trim();
+                let should_fallback = primary_err.is_not_found()
+                    && !fallback_trimmed.is_empty()
+                    && !urls_equivalent(target_url, fallback_trimmed);
+                if should_fallback {
+                    let fallback_started = Instant::now();
+                    return match self.get_bytes(fallback_trimmed, options, None) {
+                        Ok(fb_resp) => ConnectivityCheckResult {
+                            status: ConnectivityCheckStatus::NetworkReachableManifestNotFound,
+                            latency_ms: Some(fallback_started.elapsed().as_millis() as u64),
+                            primary_url: target_url.to_string(),
+                            primary_status_code: primary_err.http_status_code(),
+                            primary_error: Some(primary_err.to_string()),
+                            fallback_url: Some(fallback_trimmed.to_string()),
+                            fallback_status_code: Some(fb_resp.status_code),
+                            fallback_error: None,
+                            active_mirror_name: fb_resp.active_mirror_name,
+                            final_url: Some(fb_resp.final_url),
+                        },
+                        Err(fb_err) => ConnectivityCheckResult {
+                            status: ConnectivityCheckStatus::NetworkUnreachable,
+                            latency_ms: None,
+                            primary_url: target_url.to_string(),
+                            primary_status_code: primary_err.http_status_code(),
+                            primary_error: Some(primary_err.to_string()),
+                            fallback_url: Some(fallback_trimmed.to_string()),
+                            fallback_status_code: fb_err.http_status_code(),
+                            fallback_error: Some(fb_err.to_string()),
+                            active_mirror_name: None,
+                            final_url: None,
+                        },
+                    };
+                }
+
+                ConnectivityCheckResult {
+                    status: ConnectivityCheckStatus::NetworkUnreachable,
+                    latency_ms: None,
+                    primary_url: target_url.to_string(),
+                    primary_status_code: primary_err.http_status_code(),
+                    primary_error: Some(primary_err.to_string()),
+                    fallback_url: None,
+                    fallback_status_code: None,
+                    fallback_error: None,
+                    active_mirror_name: None,
+                    final_url: None,
+                }
+            }
+        }
+    }
+}
+
+/// 分层连通性自检状态分类。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConnectivityCheckStatus {
+    /// 目标地址本身直接可达（HTTP 2xx / 304）。
+    Reachable,
+    /// 网络与镜像节点可达，但目标清单地址返回 HTTP 404。
+    NetworkReachableManifestNotFound,
+    /// 网络或 TLS 不可达（或 404 回退默认探针同样失败）。
+    NetworkUnreachable,
+}
+
+/// 分层连通性自检结果，明确区分清单路径 404 与底层网络/TLS 故障。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConnectivityCheckResult {
+    /// 分层连通性判定状态。
+    pub status: ConnectivityCheckStatus,
+    /// 成功路径的往返耗时（毫秒）；不可达时为 `None`。
+    pub latency_ms: Option<u64>,
+    /// 主目标探测 URL（如更新清单地址）。
+    pub primary_url: String,
+    /// 主目标探测返回的 HTTP 状态码（若有）。
+    pub primary_status_code: Option<u16>,
+    /// 主目标探测失败诊断信息（成功时为 `None`）。
+    pub primary_error: Option<String>,
+    /// 触发 404 回退时使用的默认连通性探针 URL。
+    pub fallback_url: Option<String>,
+    /// 回退探针返回的 HTTP 状态码（若有）。
+    pub fallback_status_code: Option<u16>,
+    /// 回退探针失败诊断信息（若有）。
+    pub fallback_error: Option<String>,
+    /// 最终命中的镜像规则名称（直连原站或失败时为 `None`）。
+    pub active_mirror_name: Option<String>,
+    /// 最终成功响应的 URL（若有）。
+    pub final_url: Option<String>,
+}
+
+impl ConnectivityCheckResult {
+    /// 网络与镜像节点是否整体可达（目标直接可达或 404 回退探针可达均返回 `true`）。
+    #[must_use]
+    pub const fn is_network_reachable(&self) -> bool {
+        !matches!(self.status, ConnectivityCheckStatus::NetworkUnreachable)
+    }
+
+    /// 是否命中「网络正常但目标清单地址返回 404」分层状态。
+    #[must_use]
+    pub const fn is_manifest_not_found(&self) -> bool {
+        matches!(
+            self.status,
+            ConnectivityCheckStatus::NetworkReachableManifestNotFound
+        )
+    }
+
+    /// 生成纯英文、可排查的分层连通性诊断摘要（供上层 UI 展示与复制详情）。
+    #[must_use]
+    pub fn diagnostic_summary(&self) -> String {
+        match self.status {
+            ConnectivityCheckStatus::Reachable => {
+                let status = self
+                    .primary_status_code
+                    .map_or_else(|| String::from("OK"), |code| format!("HTTP {code}"));
+                let latency = self
+                    .latency_ms
+                    .map_or_else(String::new, |ms| format!(" in {ms} ms"));
+                let source = self
+                    .active_mirror_name
+                    .as_deref()
+                    .unwrap_or("direct origin");
+                format!("reachable ({status}{latency} via {source})")
+            }
+            ConnectivityCheckStatus::NetworkReachableManifestNotFound => {
+                let fb_status = self
+                    .fallback_status_code
+                    .map_or_else(|| String::from("OK"), |code| format!("HTTP {code}"));
+                let latency = self
+                    .latency_ms
+                    .map_or_else(String::new, |ms| format!(" in {ms} ms"));
+                let source = self
+                    .active_mirror_name
+                    .as_deref()
+                    .unwrap_or("direct origin");
+                format!(
+                    "network and mirrors reachable ({fb_status}{latency} via {source}), \
+                     but manifest URL returned HTTP 404"
+                )
+            }
+            ConnectivityCheckStatus::NetworkUnreachable => {
+                let primary = self
+                    .primary_error
+                    .as_deref()
+                    .unwrap_or("request failed without details");
+                if let Some(fb_err) = self.fallback_error.as_deref() {
+                    format!(
+                        "network or TLS unreachable: primary returned {primary}; \
+                         fallback probe failed: {fb_err}"
+                    )
+                } else {
+                    format!("network or TLS unreachable: {primary}")
+                }
+            }
+        }
+    }
+}
+
+fn urls_equivalent(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    matches!((Url::parse(a), Url::parse(b)), (Ok(ua), Ok(ub)) if ua == ub)
 }
 
 enum ProbeChainOutcome {
@@ -4672,6 +4867,128 @@ Connection: close
         assert!(requests[1].starts_with("HEAD / "));
     }
 
+    #[test]
+    fn check_connectivity_with_fallback_reports_manifest_404_when_default_probe_succeeds() {
+        let mut profile = SharedNetworkProfile::default();
+        profile.proxy.mode = ProxyMode::Direct;
+        let client = MirrorHttpClient::new(profile, "unbound-updater-test/0.1").unwrap();
+
+        let (base, handle) = spawn_loopback_server(2, |req_line, _| {
+            if req_line.contains("/releases/latest/download/update-manifest.json") {
+                String::from(
+                    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+            } else {
+                String::from("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+            }
+        });
+
+        let target_url = format!("{base}/releases/latest/download/update-manifest.json");
+        let fallback_url = format!("{base}/probe/readme.md");
+        let res = client.check_connectivity_with_fallback(
+            &target_url,
+            &fallback_url,
+            &MirrorRequestOptions::default(),
+        );
+        handle.join().unwrap();
+
+        assert_eq!(
+            res.status,
+            ConnectivityCheckStatus::NetworkReachableManifestNotFound
+        );
+        assert!(res.is_network_reachable());
+        assert!(res.is_manifest_not_found());
+        assert_eq!(res.primary_status_code, Some(404));
+        assert_eq!(res.fallback_status_code, Some(200));
+        assert_eq!(res.fallback_url.as_deref(), Some(fallback_url.as_str()));
+        assert!(res.fallback_error.is_none());
+        assert!(res.latency_ms.is_some());
+        let summary = res.diagnostic_summary();
+        assert!(
+            summary.contains("HTTP 404"),
+            "unexpected summary: {summary}"
+        );
+        assert!(
+            summary.contains("reachable"),
+            "unexpected summary: {summary}"
+        );
+    }
+
+    #[test]
+    fn check_connectivity_with_fallback_reports_unreachable_when_default_probe_also_fails() {
+        let mut profile = SharedNetworkProfile::default();
+        profile.proxy.mode = ProxyMode::Direct;
+        let client = MirrorHttpClient::new(profile, "unbound-updater-test/0.1").unwrap();
+
+        let (base, handle) = spawn_loopback_server(2, |req_line, _| {
+            if req_line.contains("/releases/latest/download/update-manifest.json") {
+                String::from(
+                    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+            } else {
+                String::from(
+                    "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+            }
+        });
+
+        let target_url = format!("{base}/releases/latest/download/update-manifest.json");
+        let fallback_url = format!("{base}/probe/readme.md");
+        let res = client.check_connectivity_with_fallback(
+            &target_url,
+            &fallback_url,
+            &MirrorRequestOptions::default(),
+        );
+        handle.join().unwrap();
+
+        assert_eq!(res.status, ConnectivityCheckStatus::NetworkUnreachable);
+        assert!(!res.is_network_reachable());
+        assert!(!res.is_manifest_not_found());
+        assert_eq!(res.primary_status_code, Some(404));
+        assert_eq!(res.fallback_status_code, Some(503));
+        assert!(res.primary_error.is_some());
+        assert!(res.fallback_error.is_some());
+        assert!(res.latency_ms.is_none());
+        let summary = res.diagnostic_summary();
+        assert!(
+            summary.contains("unreachable") && summary.contains("fallback probe failed"),
+            "unexpected summary: {summary}"
+        );
+    }
+
+    #[test]
+    fn check_connectivity_with_fallback_reports_unreachable_on_network_error() {
+        let mut profile = SharedNetworkProfile::default();
+        profile.proxy.mode = ProxyMode::Direct;
+        let client = MirrorHttpClient::new(profile, "unbound-updater-test/0.1").unwrap();
+
+        // 绑定后立即释放端口，确定性触发本地连接拒绝
+        let closed_port = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap().port()
+        };
+        let target_url = format!("http://127.0.0.1:{closed_port}/update-manifest.json");
+        let fallback_url = format!("http://127.0.0.1:{closed_port}/probe/readme.md");
+
+        let res = client.check_connectivity_with_fallback(
+            &target_url,
+            &fallback_url,
+            &MirrorRequestOptions::default(),
+        );
+        assert_eq!(res.status, ConnectivityCheckStatus::NetworkUnreachable);
+        assert!(!res.is_network_reachable());
+        assert!(!res.is_manifest_not_found());
+        assert_eq!(res.primary_status_code, None);
+        assert!(res.primary_error.is_some());
+        assert!(res.fallback_url.is_none());
+        assert!(res.latency_ms.is_none());
+        let summary = res.diagnostic_summary();
+        assert!(
+            summary.contains("network or TLS unreachable"),
+            "unexpected summary: {summary}"
+        );
+    }
+
     #[allow(clippy::type_complexity)]
     fn spawn_concurrent_range_server(
         payload: Vec<u8>,
@@ -4952,7 +5269,7 @@ Connection: close
         let global_cands = global_client.build_ordered_candidates(&origin, true);
         assert!(global_cands[0].rule_id.is_none());
         assert!(global_cands[0].allow_fallback);
-        assert_eq!(global_cands.len(), 6); // origin + 5 builtins
+        assert_eq!(global_cands.len(), 8); // origin + 7 builtins
 
         // 2. Auto + ChinaMainland + 无代理 -> 内置镜像优先（HK Direct 第一），原站兜底
         let cn_client = MirrorHttpClient::new(profile.clone(), "unbound-updater-test/0.1")

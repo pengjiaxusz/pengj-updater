@@ -50,7 +50,11 @@ use crate::network::profile::SharedNetworkProfile;
 use crate::network::transport::{
     DEFAULT_DOWNLOAD_CONNECTIONS, DEFAULT_MIN_CHUNKED_BYTES, DownloadChunkCallback,
     FileDownloadResponse, HttpDownloadResponse, MAX_DOWNLOAD_CONNECTIONS, MirrorHttpClient,
-    MirrorRequestOptions, ResumableDownloadRequest, RetryPolicy,
+    MirrorRequestOptions, ResumableDownloadRequest, RetryPolicy, part_file_path,
+};
+use crate::progress::{
+    DominantSourceTracker, SessionSpeedTracker, ThrottledProgressReporter, UpdateProgressPhase,
+    UpdateProgressSnapshot,
 };
 
 /// 增量更新多文件并发下载默认线程数。
@@ -58,7 +62,6 @@ pub const DEFAULT_MAX_CONCURRENT_FILES: usize = 4;
 
 /// 增量更新多文件并发下载最大线程数上限。
 pub const MAX_CONCURRENT_FILES: usize = 8;
-use crate::progress::{ThrottledProgressReporter, UpdateProgressPhase, UpdateProgressSnapshot};
 
 /// 制品下载抽象接缝（生产环境绑定 [`MirrorHttpClient`]，单测可注入内存/回环桩实现零外网确定性验证）。
 pub trait ArtifactFetcher: Send + Sync {
@@ -1287,6 +1290,27 @@ impl UpdateCoordinator {
                 effective_concurrent_files(req.max_concurrent_downloads).min(task_count);
             let per_file_bytes: Vec<AtomicU64> =
                 (0..task_count).map(|_| AtomicU64::new(0)).collect();
+            let initial_slot_baselines: Vec<Option<u64>> = download_actions
+                .iter()
+                .map(|action| {
+                    let cached = match action {
+                        PlanAction::ApplyDelta { path, delta, .. } => cache_artifact_path(
+                            &downloads_dir,
+                            &delta.patch_sha256,
+                            &format!("{path}.pjdelta"),
+                        ),
+                        PlanAction::DownloadFull { file } => cache_artifact_path(
+                            &downloads_dir,
+                            &file.archive_sha256,
+                            &format!("{}.archive", file.path),
+                        ),
+                        PlanAction::Skip { .. } | PlanAction::Remove { .. } => return None,
+                    };
+                    let part_len = existing_part_file_bytes(&cached);
+                    (part_len > 0).then_some(part_len)
+                })
+                .collect();
+            let telemetry = Mutex::new(DownloadTelemetry::new(started_at, initial_slot_baselines));
             let next_task = AtomicUsize::new(0);
             let abort_flag = AtomicBool::new(false);
             let slots: Mutex<Vec<Option<UpdaterResult<DownloadedActionOutcome>>>> =
@@ -1299,24 +1323,32 @@ impl UpdateCoordinator {
                         .iter()
                         .map(|b| b.load(Ordering::Relaxed))
                         .sum();
-                    let speed = compute_speed(agg, started_at);
+                    let (speed, dominant_mirror, active_sources) = {
+                        let mut guard = telemetry
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        guard.record_at(slot, item_done, mirror, Instant::now())
+                    };
                     self.update_job_context(
                         job_id,
                         None,
                         Some(agg),
                         Some(Some(total_expected.max(agg))),
-                        Some(mirror.map(ToOwned::to_owned)),
+                        Some(dominant_mirror.clone()),
                         None,
                     );
-                    self.reporter.report(UpdateProgressSnapshot::new(
-                        job_id,
-                        UpdateProgressPhase::Downloading,
-                        agg,
-                        Some(total_expected.max(agg)),
-                        speed,
-                        detail,
-                        mirror.map(ToOwned::to_owned),
-                    ));
+                    self.reporter.report(
+                        UpdateProgressSnapshot::new(
+                            job_id,
+                            UpdateProgressPhase::Downloading,
+                            agg,
+                            Some(total_expected.max(agg)),
+                            speed,
+                            detail,
+                            dominant_mirror,
+                        )
+                        .with_active_source_count(Some(active_sources)),
+                    );
                 };
 
             std::thread::scope(|scope| {
@@ -1700,26 +1732,35 @@ impl UpdateCoordinator {
         );
 
         let started_at = Instant::now();
+        let initial_part_bytes = existing_part_file_bytes(&cached_archive_path);
+        let mut telemetry = DownloadTelemetry::new(
+            started_at,
+            vec![(initial_part_bytes > 0).then_some(initial_part_bytes)],
+        );
         let mut chunk_cb = |done: u64, total: Option<u64>, mirror: Option<&str>| {
-            let speed = compute_speed(done, started_at);
+            let (speed, dominant_mirror, active_sources) =
+                telemetry.record_at(0, done, mirror, Instant::now());
             let eff_total = total.or(Some(fallback.size));
             self.update_job_context(
                 job_id,
                 None,
                 Some(done),
                 Some(eff_total),
-                Some(mirror.map(ToOwned::to_owned)),
+                Some(dominant_mirror.clone()),
                 None,
             );
-            self.reporter.report(UpdateProgressSnapshot::new(
-                job_id,
-                UpdateProgressPhase::Downloading,
-                done,
-                eff_total,
-                speed,
-                "downloading full fallback package",
-                mirror.map(ToOwned::to_owned),
-            ));
+            self.reporter.report(
+                UpdateProgressSnapshot::new(
+                    job_id,
+                    UpdateProgressPhase::Downloading,
+                    done,
+                    eff_total,
+                    speed,
+                    "downloading full fallback package",
+                    dominant_mirror,
+                )
+                .with_active_source_count(Some(active_sources)),
+            );
         };
 
         let resp =
@@ -2340,19 +2381,76 @@ fn ensure_not_paused_or_cancelled(handle: &ActiveJobHandle) -> UpdaterResult<()>
     Ok(())
 }
 
-fn compute_speed(bytes: u64, started_at: Instant) -> u64 {
-    let secs = started_at.elapsed().as_secs_f64();
-    if secs <= 0.001 {
-        bytes
-    } else {
-        (bytes as f64 / secs) as u64
+fn existing_part_file_bytes(dest_path: &Path) -> u64 {
+    fs::metadata(part_file_path(dest_path)).map_or(0, |meta| meta.len())
+}
+
+/// 下载会话遥测聚合器（按槽位追踪断点续传基线、会话增量速率与主导源防抖）。
+struct DownloadTelemetry {
+    slot_baselines: Vec<Option<u64>>,
+    slot_prev_bytes: Vec<u64>,
+    session_new_bytes: u64,
+    speed_tracker: SessionSpeedTracker,
+    source_tracker: DominantSourceTracker,
+}
+
+impl DownloadTelemetry {
+    fn new(started_at: Instant, initial_slot_baselines: Vec<Option<u64>>) -> Self {
+        let slot_prev_bytes = initial_slot_baselines
+            .iter()
+            .map(|b| b.unwrap_or(0))
+            .collect();
+        Self {
+            slot_baselines: initial_slot_baselines,
+            slot_prev_bytes,
+            session_new_bytes: 0,
+            // 速率基线固定为 0，因为我们仅把各槽位相对于自身起始基线的新增字节累加到 session_new_bytes
+            speed_tracker: SessionSpeedTracker::with_baseline(started_at, 0),
+            source_tracker: DominantSourceTracker::new(),
+        }
+    }
+
+    fn record_at(
+        &mut self,
+        slot: usize,
+        item_done: u64,
+        mirror: Option<&str>,
+        now: Instant,
+    ) -> (u64, Option<String>, usize) {
+        let delta_for_slot = if let (Some(baseline), Some(prev)) = (
+            self.slot_baselines.get_mut(slot),
+            self.slot_prev_bytes.get_mut(slot),
+        ) {
+            if baseline.is_none() {
+                // 该槽位首次回调且磁盘无 .part 基线：锁定首帧存量，避免无侧文件测试桩把历史字节算入速率
+                *baseline = Some(item_done);
+                *prev = item_done;
+                0
+            } else if item_done < *prev {
+                // 差分降级单文件归档等导致槽位字节回退时重置该槽位基线，不计入负向或虚高增量
+                *baseline = Some(item_done);
+                *prev = item_done;
+                0
+            } else {
+                let delta = item_done.saturating_sub(*prev);
+                *prev = item_done;
+                delta
+            }
+        } else {
+            0
+        };
+
+        self.session_new_bytes = self.session_new_bytes.saturating_add(delta_for_slot);
+        let speed = self.speed_tracker.record_at(self.session_new_bytes, now);
+        let (dominant_mirror, active_sources) =
+            self.source_tracker.record_at(mirror, delta_for_slot, now);
+        (speed, dominant_mirror, active_sources)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::network::transport::part_file_path;
     use unbound_updater_core::{
         ComponentSpec, DELTA_ALGORITHM_V1, DeltaPatch, FullPackage, MANIFEST_SCHEMA_VERSION,
         ManifestFile, MemoryArchiveExtractor, compress_bytes, generate_delta,
@@ -4042,5 +4140,66 @@ mod tests {
         assert_eq!(summary.target_version, "1.5.0");
         assert_eq!(coordinator.phase(), CoordinatorPhase::UpToDate);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn download_telemetry_excludes_multi_slot_resume_baselines_and_debounces_sources() {
+        let t0 = Instant::now();
+        // 槽位 0 已有 50 MB 存量，槽位 1 已有 30 MB 存量
+        let mut telemetry = DownloadTelemetry::new(t0, vec![Some(50_000_000), Some(30_000_000)]);
+
+        // 恢复瞬间（10ms）两个槽位仅分别新增 100 KB，速率必须保持 0（小于最小采样窗口）
+        let (speed0, dom0, count0) = telemetry.record_at(
+            0,
+            50_100_000,
+            Some("Mirror A"),
+            t0 + std::time::Duration::from_millis(10),
+        );
+        assert_eq!(speed0, 0);
+        assert_eq!(dom0.as_deref(), Some("Mirror A"));
+        assert_eq!(count0, 1);
+
+        // 200ms 后槽位 1 从直连原站（None）新增 100 KB -> 本次会话总新增 200 KB，速率应为 1_000_000 B/s
+        // 而非计入 80 MB 存量字节的 401_000_000 B/s；同时仍在 1.5s 防抖窗口内，主导源保持 Mirror A，活跃源为 2
+        let (speed1, dom1, count1) = telemetry.record_at(
+            1,
+            30_100_000,
+            None,
+            t0 + std::time::Duration::from_millis(200),
+        );
+        assert_eq!(speed1, 1_000_000);
+        assert_eq!(dom1.as_deref(), Some("Mirror A"));
+        assert_eq!(count1, 2);
+
+        // 槽位 0 回退重置（模拟差分降级单文件归档）不计入负向或虚高增量
+        let (speed2, _, _) =
+            telemetry.record_at(0, 0, None, t0 + std::time::Duration::from_millis(400));
+        assert!(speed2 <= 1_000_000);
+    }
+
+    #[test]
+    fn download_telemetry_locks_first_chunk_when_no_part_file_baseline_exists() {
+        let t0 = Instant::now();
+        let mut telemetry = DownloadTelemetry::new(t0, vec![None]);
+
+        // 无侧文件基线时首次回调锁定 20 MB，速率为 0
+        let (speed0, dom0, count0) = telemetry.record_at(
+            0,
+            20_000_000,
+            Some("Mirror Fast"),
+            t0 + std::time::Duration::from_millis(200),
+        );
+        assert_eq!(speed0, 0);
+        assert_eq!(dom0.as_deref(), Some("Mirror Fast"));
+        assert_eq!(count0, 1);
+
+        // 500ms 后再新增 500 KB -> 速率为 1_000_000 B/s
+        let (speed1, _, _) = telemetry.record_at(
+            0,
+            20_500_000,
+            Some("Mirror Fast"),
+            t0 + std::time::Duration::from_millis(700),
+        );
+        assert_eq!(speed1, 1_000_000);
     }
 }
